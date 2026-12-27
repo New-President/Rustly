@@ -621,8 +621,8 @@ fn details_follow_the_options_of_mpv() {
     player.close();
 }
 
-/// The memory of a process that is loaded now, in bytes.
-fn resident(pid: u32) -> usize {
+/// Current and peak resident memory of a process, in bytes.
+fn resident(pid: u32) -> (usize, usize) {
     use windows::Win32::System::ProcessStatus::*;
     use windows::Win32::System::Threading::*;
     let mut counters = PROCESS_MEMORY_COUNTERS::default();
@@ -633,20 +633,18 @@ fn resident(pid: u32) -> usize {
         GetProcessMemoryInfo(process, &mut counters, size).unwrap();
         let _ = windows::Win32::Foundation::CloseHandle(process);
     }
-    counters.WorkingSetSize
+    (counters.WorkingSetSize, counters.PeakWorkingSetSize)
 }
 
 #[test]
 fn a_running_video_keeps_only_the_memory_it_still_uses() {
     let media = Media::new();
     let player = Player::start(&media.video(60, Pattern::Ring), &[]);
-    std::thread::sleep(Duration::from_secs(1));
-    let started = resident(player.process.pid());
-    // It happens after 100 pictures, which are 3.4 seconds.
-    std::thread::sleep(Duration::from_secs(4));
-    let running = resident(player.process.pid());
-    println!("{} KB, then {} KB", started / 1024, running / 1024);
-    assert!(running * 10 < started * 8, "{started}, then {running}");
+    // Memory is given back after the card takes over and again after STEADY (30) pictures.
+    std::thread::sleep(Duration::from_secs(5));
+    let (running, peak) = resident(player.process.pid());
+    println!("{} KB peak, then {} KB", peak / 1024, running / 1024);
+    assert!(running * 10 < peak * 8, "{peak}, then {running}");
     player.close();
 }
 

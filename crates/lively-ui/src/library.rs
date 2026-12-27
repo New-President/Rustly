@@ -234,6 +234,8 @@ mod tests {
         // Second call hits the mtime cache.
         assert_eq!(folder_size(dir.path()), 350);
         // Adding a file directly in the folder updates its mtime and refreshes the total.
+        // Wait past coarse filesystem timestamp granularity on virtualized CI runners.
+        std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::write(dir.path().join("c.bin"), vec![0u8; 50]).unwrap();
         assert_eq!(folder_size(dir.path()), 400);
     }

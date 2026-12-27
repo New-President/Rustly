@@ -62,6 +62,8 @@ pub struct Core {
     pub update_events: Vec<Sender<()>>,
     /// `get_update_status` answers with this; `None`: unimplemented.
     pub update_status: Option<i32>,
+    /// `check_update` waits while this is set, like a core querying GitHub.
+    pub check_update_hold: bool,
     /// `start_update` waits while this is set, like a core that is still running the update.
     pub start_update_hold: bool,
 }
@@ -284,6 +286,9 @@ impl settings::settings_service_server::SettingsService for Fake {
 impl update::update_service_server::UpdateService for Fake {
     async fn check_update(&self, _: Request<()>) -> Result<Response<()>, Status> {
         self.record("check-update");
+        while self.core().check_update_hold {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         ok(())
     }
     async fn get_update_status(

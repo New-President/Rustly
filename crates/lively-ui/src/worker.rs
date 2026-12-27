@@ -875,7 +875,7 @@ impl Session {
         Ok(Context {
             core_initialized,
             packaged: host.packaged,
-            beta_build: cfg!(feature = "beta"),
+            beta_build: cfg!(feature = "beta") || self.previous.test_build,
             displays: clients.screens().await?,
             audio_devices: host.audio_devices,
             default_audio_device: host.default_audio_device,

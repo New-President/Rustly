@@ -27,7 +27,7 @@
   #endif
 #endif
 #ifndef AppVersion
-  #define AppVersion "3.1.2"
+  #define AppVersion "3.1.3"
 #endif
 #ifdef Release
   #define MyAppName "Rustly Wallpaper"

@@ -247,7 +247,10 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("close_wallpapers", "TextCloseWallpapers"),
     ("color", "AppThemeColor.Header"),
     ("restore_default", "=Restore default"),
-    ("about", "AboutMe.Text"),
+    (
+        "about",
+        "=Hi, I'm New-President, developer of Rustly Wallpaper — a free and open-source (FOSS) Rust rewrite of Lively Wallpaper. Huge credit to Dani John (rocksdanister), the original creator of Lively Wallpaper.",
+    ),
     ("license", "LicenseLink.Content"),
     ("privacy", "PrivacyPolicyLink.Content"),
     ("attribution", "AttributionLink.Content"),

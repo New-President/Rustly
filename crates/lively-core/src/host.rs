@@ -31,11 +31,14 @@ struct PendingClose {
     failures: Vec<String>,
 }
 
+type ChannelSwitchOutcome =
+    Result<Option<(crate::updater::Updater, Option<std::path::PathBuf>)>, String>;
+
 struct ChannelSwitchTask {
     channel: crate::updater::Channel,
     reply: std::sync::Arc<std::sync::Mutex<Option<Reply>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    receiver: mpsc::Receiver<Result<Option<(crate::updater::Updater, std::path::PathBuf)>, String>>,
+    receiver: mpsc::Receiver<ChannelSwitchOutcome>,
 }
 
 /// Runs release-channel switch lookup, download, and SHA-256 verification off the main thread,
@@ -97,27 +100,43 @@ impl PendingChannelSwitch {
                         .as_ref()
                         .is_none_or(|r| r.is_closed())
             };
-            let outcome =
-                (|| -> Result<Option<(crate::updater::Updater, std::path::PathBuf)>, String> {
-                    let Some(other) = updater
-                        .prepare_channel_switch(channel, packaged, &transport)
-                        .map_err(|e| e.to_string())?
-                    else {
-                        return Ok(None);
-                    };
-                    if is_cancelled() {
-                        return Ok(None);
-                    }
-                    let path = other
-                        .download_and_verify(&transport, &directory)
-                        .map_err(|e| e.to_string())?;
-                    if is_cancelled() {
-                        let _ = std::fs::remove_file(&path);
-                        return Ok(None);
-                    }
-                    Ok(Some((other, path)))
-                })();
-            if let Err(mpsc::SendError(Ok(Some((_, path))))) = tx.send(outcome) {
+            let outcome = (|| -> ChannelSwitchOutcome {
+                let Some(mut other) = updater
+                    .prepare_channel_switch(channel, packaged, &transport)
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Ok(None);
+                };
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let same_repo = updater
+                    .repositories
+                    .get(updater.channel)
+                    .ok()
+                    .zip(updater.repositories.get(channel).ok())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                let current = lively_models::default_app_version();
+                let already_running = same_repo
+                    && other.candidate.as_ref().is_some_and(|c| {
+                        crate::updater::tag_version(&c.release.tag_name)
+                            == crate::updater::tag_version(&current)
+                    });
+                if already_running {
+                    other.candidate = None;
+                    other.status = 0;
+                    return Ok(Some((other, None)));
+                }
+                let path = other
+                    .download_and_verify(&transport, &directory)
+                    .map_err(|e| e.to_string())?;
+                if is_cancelled() {
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(None);
+                }
+                Ok(Some((other, Some(path))))
+            })();
+            if let Err(mpsc::SendError(Ok(Some((_, Some(path)))))) = tx.send(outcome) {
                 let _ = std::fs::remove_file(path);
             }
             wake();
@@ -143,7 +162,7 @@ impl PendingChannelSwitch {
                 // Signal cancellation to the worker; if it already returned a file, clean it up.
                 task.cancelled
                     .store(true, std::sync::atomic::Ordering::Release);
-                if let Ok(Ok(Some((_, path)))) = task.receiver.try_recv() {
+                if let Ok(Ok(Some((_, Some(path))))) = task.receiver.try_recv() {
                     let _ = std::fs::remove_file(path);
                 }
                 continue;
@@ -167,26 +186,32 @@ impl PendingChannelSwitch {
                     if closed_now {
                         task.cancelled
                             .store(true, std::sync::atomic::Ordering::Release);
-                        let _ = std::fs::remove_file(&path);
+                        if let Some(path) = path {
+                            let _ = std::fs::remove_file(&path);
+                        }
                         continue;
                     }
                     let old = state.settings.is_beta_opt_in;
                     state.settings.is_beta_opt_in = task.channel == crate::updater::Channel::Beta;
                     if let Err(e) = state.save_settings() {
                         state.settings.is_beta_opt_in = old;
-                        let _ = std::fs::remove_file(&path);
+                        if let Some(path) = path {
+                            let _ = std::fs::remove_file(&path);
+                        }
                         finish(Err(internal(e)));
                         continue;
                     }
-                    if let Err(e) = installer.launch(&path) {
-                        state.settings.is_beta_opt_in = old;
-                        let _ = state.save_settings();
-                        finish(Err(internal(e)));
-                        continue;
+                    if let Some(path) = path {
+                        if let Err(e) = installer.launch(&path) {
+                            state.settings.is_beta_opt_in = old;
+                            let _ = state.save_settings();
+                            finish(Err(internal(e)));
+                            continue;
+                        }
+                        *quit = true;
                     }
                     state.updater = other;
                     updated = true;
-                    *quit = true;
                     finish(Ok(vec![]));
                 }
                 Ok(Err(message)) => {
@@ -4686,6 +4711,67 @@ mod tests {
         assert_eq!(ok_installer.launched.lock().unwrap().len(), 1);
         assert!(state.settings.is_beta_opt_in);
         assert_eq!(state.updater.channel, crate::updater::Channel::Beta);
+        assert!(rx.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn channel_switch_same_repo_same_version_persists_without_reinstalling() {
+        use sha2::Digest;
+        struct SameVersionTransport;
+        impl crate::updater::Transport for SameVersionTransport {
+            fn releases(
+                &self,
+                _repo: &str,
+            ) -> anyhow::Result<Vec<lively_common::network::Release>> {
+                let current = lively_models::default_app_version();
+                let digest = format!("sha256:{:x}", sha2::Sha256::digest(b"same-version-bin"));
+                Ok(serde_json::from_value(serde_json::json!([{
+                    "tag_name": format!("v{current}"),
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "rustly_installer.exe",
+                        "browser_download_url": "http://127.0.0.1/same.exe",
+                        "digest": digest
+                    }]
+                }]))?)
+            }
+            fn download(&self, _url: &str, _destination: &std::path::Path) -> anyhow::Result<()> {
+                panic!("same-repo same-version switch must not download installer");
+            }
+        }
+        struct NeverLaunch;
+        impl crate::updater::Installer for NeverLaunch {
+            fn launch(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+                panic!("same-repo same-version switch must not launch installer");
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut state = State::open(root.path(), true).unwrap();
+        state.updater = crate::updater::Updater::new(crate::updater::Repositories {
+            stable: Some("New-President/Rustly".into()),
+            beta: Some("New-President/Rustly".into()),
+        });
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let call = Call {
+            method: "update.switch_release_channel",
+            payload: lively_ipc::update::SwitchReleaseChannelRequest { channel: 1 }.encode_to_vec(),
+            reply,
+            events: None,
+        };
+        let mut pending = PendingChannelSwitch::default();
+        pending.start(&state, call, false, SameVersionTransport, move || {
+            let _ = wake_tx.send(());
+        });
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker finished");
+        let mut quit = false;
+        assert!(pending.poll(&mut state, &NeverLaunch, &mut quit));
+        assert!(!quit);
+        assert!(state.settings.is_beta_opt_in);
+        assert_eq!(state.updater.channel, crate::updater::Channel::Beta);
+        assert_eq!(state.updater.status, 0);
         assert!(rx.try_recv().unwrap().is_ok());
     }
 

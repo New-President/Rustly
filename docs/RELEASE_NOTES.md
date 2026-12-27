@@ -7,14 +7,12 @@ The installer is not signed, so Windows may warn you: choose *More info*, then *
 - An installed original from GitHub is replaced. Your wallpapers and settings stay.
 - The Microsoft Store version is a separate app. Close it and turn off its start with Windows before you use this one.
 
-**New in 3.1.2**
+**New in 3.1.3**
 
-- Native picture wallpapers now render through a DirectComposition surface so they remain visible on Windows 11 24H2+ raised desktop layers.
-- Moving the wallpaper folder now migrates nested screensaver layouts and disconnected-monitor entries transactionally with rollback on failure.
-- Shared duplicate native video playback now preserves mpv subtitle/fallback handoff across all displays, supports per-monitor pause/resume and partial close, and keeps paused slider adjustments responsive.
-- Manual update checks run off the core's main thread with coalescing, and cancelling a release-channel switch stops it end-to-end across lookup, download, verification and launch.
-- Fixed the Help page Community link to point to GitHub Issues, isolated download-progress updates to the active library tile, and guarded WebView2 media resume against restarting ended media.
-- Re-verified whole-app Windows Sandbox benchmarks with 70-point desktop pixel validation for picture wallpapers.
+- Fixed switching the Updates page release channel to Beta: opt-in beta channel state now persists across restarts and reflects immediately in the UI, version badge, and changelog, without redundantly reinstalling when both channels share the current release.
+- Redesigned the Updates page changelog with generous padding, Fluent release cards, Latest/Beta badges, refined typography, and custom scrollbars in both dark and light themes.
+- Clicking **Check for update** now transitions the button into a loading spinner while checking, then switches to **Install update** if an update is available or returns to **Check for update** if up to date.
+- Updated the About page to credit New-President for Rustly Wallpaper alongside Dani John (rocksdanister) as the original creator of Lively Wallpaper.
 
 **New compared to the original**
 

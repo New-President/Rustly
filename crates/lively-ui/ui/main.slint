@@ -1,4 +1,4 @@
-import { ProgressIndicator, VerticalBox, HorizontalBox, Button, LineEdit, ScrollView, CheckBox, ComboBox, Slider, TextEdit, Palette } from "std-widgets.slint";
+import { ProgressIndicator, Spinner, VerticalBox, HorizontalBox, Button, LineEdit, ScrollView, CheckBox, ComboBox, Slider, TextEdit, Palette } from "std-widgets.slint";
 import { Look, Glyph, Note, Pressable, IconButton, TabButton, SideItem, Segmented, Bar, ProgressLine, Sheet } from "parts.slint";
 import { SettingRow, SettingList, SettingCard, Card } from "settings.slint";
 import { TitleStrip, SearchBox } from "title.slint";
@@ -220,6 +220,7 @@ export component MainWindow inherits Window {
     in property <string> update-version-text;
     in property <string> update-status-text;
     in property <bool> update-can-install: false;
+    in property <bool> update-checking: false;
     in property <bool> update-downloading: false;
     in property <string> details-description;
     in property <string> details-kind;
@@ -742,8 +743,36 @@ export component MainWindow inherits Window {
                                             alignment: center;
                                             HorizontalLayout {
                                                 spacing: 8px;
-                                                Button { text: root.text.check-update; enabled: !root.update-downloading; clicked => { root.action("check-update", ""); } }
-                                                if root.update-can-install || root.update-downloading: Button { text: root.text.install-update; primary: true; enabled: root.update-can-install && !root.update-downloading; clicked => { root.action("start-update", ""); } }
+                                                if root.update-checking: Rectangle {
+                                                    height: 32px;
+                                                    min-width: 132px;
+                                                    border-radius: 4px;
+                                                    border-width: 1px;
+                                                    border-color: Look.stroke;
+                                                    background: Look.card;
+                                                    accessible-role: progress-indicator;
+                                                    accessible-label: root.text.please-wait;
+                                                    HorizontalLayout {
+                                                        alignment: center;
+                                                        padding-left: 16px;
+                                                        padding-right: 16px;
+                                                        Spinner {
+                                                            indeterminate: true;
+                                                            width: 18px;
+                                                            height: 18px;
+                                                        }
+                                                    }
+                                                }
+                                                if !root.update-checking && (root.update-can-install || root.update-downloading): Button {
+                                                    text: root.text.install-update;
+                                                    primary: true;
+                                                    enabled: root.update-can-install && !root.update-downloading;
+                                                    clicked => { root.action("start-update", ""); }
+                                                }
+                                                if !root.update-checking && !root.update-can-install && !root.update-downloading: Button {
+                                                    text: root.text.check-update;
+                                                    clicked => { root.action("check-update", ""); }
+                                                }
                                             }
                                         }
                                     }

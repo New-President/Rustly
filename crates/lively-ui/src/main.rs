@@ -108,6 +108,7 @@ struct State {
     )>,
     /// True from "start-update" until the core answers it: the interface's own update
     /// run (UI-17), as upstream's `IsUpdateDownloading`. Not derived from the wire status.
+    update_checking: bool,
     update_downloading: bool,
     /// Page to return to if the user chooses "Wait" on the close-during-download dialog.
     close_return_page: String,
@@ -1430,9 +1431,23 @@ fn switch_release(app: &App, ui: &MainWindow) {
             let _ = window.upgrade_in_event_loop(move |ui| {
                 let mut state = handle.state();
                 state.release_cancel = None;
+                let switched = matches!(result, Ok(Reply::Done));
+                if switched {
+                    state.settings.is_beta_opt_in = beta;
+                    state.context.beta_build = cfg!(feature = "beta") || beta;
+                }
                 release_stays(&ui, &state);
+                if switched {
+                    refresh_updates(&ui, &state);
+                    #[cfg(windows)]
+                    if ui.get_page() == "Updates" {
+                        sync_changelog_webview(&ui, &state, &handle);
+                    }
+                }
                 drop(state);
-                if let Err(error) = result {
+                if switched {
+                    window_events::update_status(&handle);
+                } else if let Err(error) = result {
                     ui.set_notification(error.0.into());
                 }
             });
@@ -1764,7 +1779,41 @@ fn perform(app: &App, action: &str, id: &str) {
             ui.set_controls(ModelRc::default());
             state.customise.as_ref().map(|_| Command::ResetProperties)
         }
-        "check-update" => Some(Command::CheckUpdate),
+        "check-update" => {
+            if state.update_checking || state.update_downloading {
+                return;
+            }
+            state.update_checking = true;
+            ui.set_update_checking(true);
+            drop(state);
+            app.send_then(Command::CheckUpdate, |app, ui, succeeded| {
+                if !succeeded {
+                    app.state().update_checking = false;
+                    ui.set_update_checking(false);
+                    return;
+                }
+                let handle = app.clone();
+                let window = app.window.clone();
+                if app
+                    .queue
+                    .send(Command::UpdateStatus, move |result| {
+                        let _ = window.upgrade_in_event_loop(move |ui| {
+                            let mut state = handle.state();
+                            state.update_checking = false;
+                            ui.set_update_checking(false);
+                            if let Ok(Reply::Update(update)) = result {
+                                apply_update_reply(&ui, &state, &update);
+                            }
+                        });
+                    })
+                    .is_err()
+                {
+                    app.state().update_checking = false;
+                    ui.set_update_checking(false);
+                }
+            });
+            return;
+        }
         "start-update" => {
             // PKG-10: Store builds open the Microsoft Store product page instead of downloading.
             if state.context.packaged {
@@ -1863,6 +1912,7 @@ fn refresh_updates(ui: &MainWindow, state: &State) {
         version.push_str(" (Store)");
     }
     ui.set_update_version_text(version.into());
+    ui.set_update_checking(state.update_checking);
     ui.set_update_downloading(state.update_downloading);
     if state.context.packaged {
         ui.set_update_can_install(true);
@@ -4795,8 +4845,9 @@ mod command_integration {
         h.window.invoke_activate("release:switch".into());
         h.until("beta switch", || !h.window.get_release_switching());
         assert_eq!(requests(), ["switch-channel 1"]);
+        assert!(h.app.state().context.beta_build);
+        assert_eq!(channel().index, 1);
 
-        h.app.state().context.beta_build = true;
         h.rig.core().switch_pending = true;
         h.window.invoke_activate("release:switch".into());
         h.until("pending stable switch", || requests().len() == 2);
@@ -8196,10 +8247,31 @@ mod command_integration {
             h.app.state().text("TextupdateCheckFail")
         );
 
+        h.rig.core().check_update_hold = true;
+        h.rig.core().update_status = Some(0);
         h.window.invoke_action("check-update".into(), "".into());
+        assert!(h.window.get_update_checking());
+        assert!(h.app.state().update_checking);
         h.until("check-update sent", || {
             h.rig.core().log.iter().any(|l| l == "check-update")
         });
+        h.rig.core().check_update_hold = false;
+        h.until("check-update finished (no update)", || {
+            !h.window.get_update_checking()
+        });
+        assert!(!h.window.get_update_can_install());
+
+        h.rig.core().check_update_hold = true;
+        h.rig.core().update_status = Some(1);
+        h.window.invoke_action("check-update".into(), "".into());
+        assert!(h.window.get_update_checking());
+        h.rig.core().check_update_hold = false;
+        h.until("check-update finished (update available)", || {
+            !h.window.get_update_checking()
+        });
+        assert!(h.window.get_update_available());
+        assert!(h.window.get_update_can_install());
+
         h.rig.core().start_update_hold = true;
         h.window.invoke_action("start-update".into(), "".into());
         assert!(h.window.get_update_downloading());

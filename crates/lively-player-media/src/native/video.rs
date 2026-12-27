@@ -26,9 +26,12 @@ use windows::core::{HRESULT, Interface, Result};
 /// A picture this late means that the PC slept or stood still, so the clock starts again.
 const LOST: i64 = SECOND / 2;
 /// After a pause of this length the graphics card and everything on it are given back.
-const REST: Duration = Duration::from_secs(10);
+const REST: Duration = Duration::from_secs(5);
 /// After as many pictures everything has loaded that is only needed to start.
-const STEADY: u32 = 100;
+const STEADY: u32 = 30;
+/// Sub-half-millisecond sleep intervals are shorter than the high-resolution waitable timer
+/// granularity, so show the frame immediately instead of arming a redundant wakeup.
+const SHOW_EARLY: i64 = 5_000;
 /// No card needs this long for a picture, but nothing may wait for ever.
 const DRAWN: Duration = Duration::from_secs(1);
 /// The video has subtitles, which are left to mpv.
@@ -52,8 +55,8 @@ impl Early {
         let set = wake.clone();
         std::thread::spawn(move || {
             // One after the other: Windows loads one library at a time, and the first picture
-            // only needs FFmpeg's.
-            let _ = opened.send(Foreign::open(&path, None));
+            // only needs FFmpeg's single-threaded preview decode.
+            let _ = opened.send(Foreign::open_preview(&path));
             let _ = sender.send(device(true));
             set.set();
         });
@@ -260,6 +263,8 @@ struct Card {
     filter: Option<Filter>,
     /// One swap chain per unique `(size, output)` across all duplicate windows.
     chains: Vec<Chain>,
+    /// Whether `shown` already matches the current `look.targets` -> `chains` mapping.
+    chains_synced: bool,
     /// How many pictures it has shown.
     shown: u32,
 }
@@ -409,6 +414,8 @@ impl Player {
         let card = Card::new(device?)?;
         timeline.device(card.decoder().filter(|_| self.hardware))?;
         (self.card, self.reader) = (Some(card), Some(timeline.pictures()?));
+        // Release the single-frame software preview decoder's heap pages immediately.
+        give_back_memory();
         Ok(true)
     }
 
@@ -458,7 +465,7 @@ impl Player {
                 None => self.decode(timeline)?,
             };
             let late = clock.now() - picture.start;
-            if late < 0 {
+            if late < -SHOW_EARLY {
                 self.timer.after((-late as f64 / clock.speed) as i64);
                 wait(&[&self.wake, &self.timer], None);
                 next = Some(picture);
@@ -506,6 +513,9 @@ impl Player {
                     *self.still.lock().unwrap() = Some(frozen);
                 }
                 self.look = look.clone();
+                if let Some(card) = self.card.as_mut() {
+                    card.chains_synced = false;
+                }
                 if self.shown.lock().unwrap().is_none() {
                     continue;
                 }
@@ -519,7 +529,7 @@ impl Player {
             }
             let holds = self.card.as_ref().is_some_and(Card::holds);
             if !holds && matches!(command, Command::Look(_) | Command::Screenshot(_)) {
-                // These need a picture, which may have been given back.
+                // These need a picture, which was given back.
                 self.go(timeline, timeline.local(self.last))?;
             }
             let kind = timeline.kind();
@@ -672,7 +682,6 @@ impl Player {
 
     /// Tell the window's thread of any new or reassigned swap chain.
     fn tell(&mut self, timeline: &Arc<Timeline>) -> Result<()> {
-        let targets = self.look.targets.clone();
         let card = self.card.as_mut().ok_or(E_POINTER)?;
         let mut any_new = false;
         for chain in &mut card.chains {
@@ -680,7 +689,12 @@ impl Player {
                 any_new = true;
             }
         }
-        let mapped: Vec<Option<IDXGISwapChain1>> = targets
+        if !any_new && card.chains_synced {
+            return Ok(());
+        }
+        let mapped: Vec<Option<IDXGISwapChain1>> = self
+            .look
+            .targets
             .iter()
             .map(|target| {
                 if !target.active {
@@ -716,6 +730,7 @@ impl Player {
                 self.queue.push(Event::Video(VideoEvent::Changed));
             }
         }
+        card.chains_synced = true;
         Ok(())
     }
 }
@@ -728,6 +743,7 @@ impl Card {
             device,
             filter: None,
             chains: Vec::new(),
+            chains_synced: false,
             shown: 0,
         })
     }
@@ -793,8 +809,7 @@ impl Card {
         Ok(())
     }
 
-    /// Draw the held picture into one swap chain per unique active `(size, output)`.
-    fn refresh(&mut self, stream: &Stream, look: &Look) -> Result<()> {
+    fn sync_chains(&mut self, look: &Look) -> Result<()> {
         let mut needed: Vec<((i32, i32), Output)> = Vec::new();
         for target in &look.targets {
             if !target.active {
@@ -808,8 +823,12 @@ impl Card {
                 needed.push(key);
             }
         }
+        let before = self.chains.len();
         self.chains
             .retain(|chain| needed.contains(&(chain.size, chain.output)));
+        if self.chains.len() != before {
+            self.chains_synced = false;
+        }
         for (size, output) in needed {
             if !self
                 .chains
@@ -822,8 +841,15 @@ impl Card {
                     size,
                     known: false,
                 });
+                self.chains_synced = false;
             }
         }
+        Ok(())
+    }
+
+    /// Draw the held picture into one swap chain per unique active `(size, output)`.
+    fn refresh(&mut self, stream: &Stream, look: &Look) -> Result<()> {
+        self.sync_chains(look)?;
         if self.filter.is_none() {
             self.filter = Some(Filter::new(&self.device)?);
         }

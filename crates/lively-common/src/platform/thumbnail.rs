@@ -71,11 +71,18 @@ pub fn picture_thumbnail(path: &Path, most: u32) -> Result<Thumbnail> {
             let most = most as i32;
             return get_thumbnail(path, most, most, SIIGBF(0));
         }
-        let (mut width, mut height) = (0, 0);
-        frame.GetSize(&mut width, &mut height)?;
-        let scale = (f64::from(most) / f64::from(width.max(height))).min(1.0);
-        let [width, height] =
-            [width, height].map(|side| ((f64::from(side) * scale).round() as u32).max(1));
+        let (mut orig_w, mut orig_h) = (0, 0);
+        frame.GetSize(&mut orig_w, &mut orig_h)?;
+        let needs_scale = orig_w > most || orig_h > most;
+        let (width, height) = if needs_scale {
+            let scale = f64::from(most) / f64::from(orig_w.max(orig_h));
+            (
+                ((f64::from(orig_w) * scale).round() as u32).max(1),
+                ((f64::from(orig_h) * scale).round() as u32).max(1),
+            )
+        } else {
+            (orig_w.max(1), orig_h.max(1))
+        };
         let colours = factory.CreateFormatConverter()?;
         colours.Initialize(
             &frame,
@@ -85,10 +92,14 @@ pub fn picture_thumbnail(path: &Path, most: u32) -> Result<Thumbnail> {
             0.0,
             WICBitmapPaletteTypeCustom,
         )?;
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(&colours, width, height, WICBitmapInterpolationModeFant)?;
         let mut bgra = vec![0; width as usize * height as usize * 4];
-        scaler.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+        if needs_scale {
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&colours, width, height, WICBitmapInterpolationModeFant)?;
+            scaler.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+        } else {
+            colours.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+        }
         Ok(Thumbnail {
             width,
             height,
@@ -194,14 +205,11 @@ impl Thumbnail {
         if width == 0 || height == 0 || self.bgra.len() != expected {
             return Err(Error::InvalidInput("invalid BGRA image dimensions".into()));
         }
-        let mut rgb = Vec::with_capacity(expected / 4 * 3);
-        for pixel in self.bgra.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-        }
-        let file = std::fs::File::create(path)?;
-        jpeg_encoder::Encoder::new(file, 75)
-            .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        jpeg_encoder::Encoder::new(&mut file, 75)
+            .encode(&self.bgra, width, height, jpeg_encoder::ColorType::Bgra)
             .map_err(|e| Error::WallpaperFile(format!("JPEG encoding failed: {e}")))?;
+        std::io::Write::flush(&mut file)?;
         Ok(())
     }
 }
@@ -254,5 +262,54 @@ mod tests {
             assert!(mean < 1.5, "{size:?}: {mean}");
         }
         assert!(picture_thumbnail(&folder.path().join("none.png"), 512).is_err());
+    }
+
+    #[test]
+    fn save_jpeg_preserves_bgra_channel_order_and_unscaled_dimensions() {
+        let folder = tempfile::tempdir().unwrap();
+        // Solid red in BGRA: B=10, G=30, R=240, A=255.
+        let mut bgra = Vec::with_capacity(64 * 32 * 4);
+        for _ in 0..(64 * 32) {
+            bgra.extend_from_slice(&[10, 30, 240, 255]);
+        }
+        let thumb = Thumbnail {
+            width: 64,
+            height: 32,
+            bgra,
+        };
+        let path = folder.path().join("solid.jpg");
+        thumb.save_jpeg(&path).unwrap();
+        let reloaded = picture_thumbnail(&path, 512).unwrap();
+        assert_eq!((reloaded.width, reloaded.height), (64, 32));
+        // Average pixel should stay strongly red (R >> B, R >> G), proving B/R were not swapped.
+        let count = (reloaded.width * reloaded.height) as u64;
+        let (sum_b, sum_g, sum_r) =
+            reloaded
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .fold((0u64, 0u64, 0u64), |(b, g, r), p| {
+                    (
+                        b + u64::from(p[0]),
+                        g + u64::from(p[1]),
+                        r + u64::from(p[2]),
+                    )
+                });
+        assert!(
+            sum_r / count > 220,
+            "expected red channel > 220, got {}",
+            sum_r / count
+        );
+        assert!(
+            sum_g / count < 50,
+            "expected green channel < 50, got {}",
+            sum_g / count
+        );
+        assert!(
+            sum_b / count < 30,
+            "expected blue channel < 30, got {}",
+            sum_b / count
+        );
     }
 }

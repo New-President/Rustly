@@ -86,7 +86,7 @@ impl Output {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy, PartialEq)]
 struct Settings {
     colours: [[f32; 4]; 3],
     range: [f32; 4],
@@ -197,7 +197,7 @@ struct Way {
 #[derive(Clone)]
 struct Steps {
     plan: Arc<Plan>,
-    readings: ID3D11ShaderResourceView,
+    readings: Option<ID3D11ShaderResourceView>,
     /// What the first step makes, if the picture gets another size.
     between: Option<(ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
 }
@@ -209,6 +209,7 @@ pub struct Filter {
     gather: ID3D11PixelShader,
     pixel: ID3D11PixelShader,
     settings: ID3D11Buffer,
+    last_settings: Option<Settings>,
     sampler: ID3D11SamplerState,
     tables: Option<Tables>,
     /// None as well if the graphics card is too old.
@@ -377,6 +378,7 @@ impl Filter {
                 gather: gather.ok_or(E_POINTER)?,
                 pixel: pixel.ok_or(E_POINTER)?,
                 settings: settings.ok_or(E_POINTER)?,
+                last_settings: None,
                 sampler: sampler.ok_or(E_POINTER)?,
                 tables: None,
                 meter: None,
@@ -514,24 +516,28 @@ impl Filter {
             return Ok(());
         }
         let (placed, size, window) = &place;
-        // The steps make values between those of the file.
-        let (plan, colours, format) = if stored == Format::Bgra {
-            let plan = Plan::new(placed, *size, *window);
-            (plan, None, DXGI_FORMAT_R16G16B16A16_FLOAT)
+        let format = if stored == Format::Bgra {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
         } else {
-            let (plan, colours) = Plan::with_colours(placed, *size, *window);
-            (plan, colours, DXGI_FORMAT_R16_FLOAT)
+            DXGI_FORMAT_R16_FLOAT
         };
-        let colours = colours.map(|plan| self.steps(plan, DXGI_FORMAT_R16G16_FLOAT));
+        let plan = Plan::direct(placed, *size, *window);
         self.way = Some(Way {
             place,
             picture: self.steps(plan, format)?,
-            colours: colours.transpose()?,
+            colours: None,
         });
         Ok(())
     }
 
     fn steps(&self, plan: Plan, format: DXGI_FORMAT) -> Result<Steps> {
+        if plan.is_whole() {
+            return Ok(Steps {
+                plan: Arc::new(plan),
+                readings: None,
+                between: None,
+            });
+        }
         let (across, down) = (&plan.across, &plan.down);
         let width = across.window.max(down.window) as usize;
         let mut rows = Vec::new();
@@ -553,14 +559,10 @@ impl Filter {
             self.context
                 .UpdateSubresource(&texture, 0, None, data, width as u32 * 16, 0);
         }
-        let readings = self.view(&texture, pairs)?;
-        let between = if plan.is_whole() {
-            None
-        } else {
-            let bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            let texture = self.texture(&describe((across.window, plan.height), format, bind))?;
-            Some((self.canvas(&texture)?, self.view(&texture, format)?))
-        };
+        let readings = Some(self.view(&texture, pairs)?);
+        let bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        let texture = self.texture(&describe((across.window, plan.height), format, bind))?;
+        let between = Some((self.canvas(&texture)?, self.view(&texture, format)?));
         Ok(Steps {
             plan: Arc::new(plan),
             readings,
@@ -667,13 +669,17 @@ impl Filter {
         Ok(())
     }
 
-    fn send(&self, settings: &Settings) {
+    fn send(&mut self, settings: &Settings) {
+        if self.last_settings.as_ref() == Some(settings) {
+            return;
+        }
         // SAFETY: the settings have the size of their buffer.
         unsafe {
             let data = std::ptr::from_ref(settings).cast();
             self.context
                 .UpdateSubresource(&self.settings, 0, None, data, 0, 0);
         }
+        self.last_settings = Some(*settings);
     }
 
     /// Draw the held picture into a texture, at the place it was given. The rest becomes black.
@@ -706,12 +712,19 @@ impl Filter {
         } else {
             None
         });
-        views.push(Some(picture.readings.clone()));
+        views.push(picture.readings.clone());
         // Colours BT.2020 has, but not a normal brightness, always go to a normal range.
         let range = stream.hdr.map_or(Range::NORMAL, |_| output.range());
         let (bright, power) = stream.hdr.map_or((1.0, 0.0), |hdr| hdr.system(range));
         let single = |row: [f64; 4]| row.map(|v| v as f32);
-        self.seed = (self.seed + 0.618) % 1.0;
+        let noise = if stream.format == Format::P010 && output == Output::Normal {
+            1.0 / 255.0
+        } else {
+            0.0
+        };
+        if noise != 0.0 || detail.deband {
+            self.seed = (self.seed + 0.618) % 1.0;
+        }
         let (width, height) = (stream.size.0 as f32, stream.size.1 as f32);
         // The same grain is much more light where the scale reaches further.
         let grain = stream.hdr.map_or(1.0, |hdr| hdr.reach());
@@ -738,12 +751,12 @@ impl Filter {
             deband: single(deband),
             sharpen: detail.sharpen as f32,
             // Hides the steps of 8 bits where the picture has more.
-            noise: if stream.format == Format::P010 && output == Output::Normal {
-                1.0 / 255.0
+            noise,
+            seed: if noise != 0.0 || detail.deband {
+                self.seed
             } else {
                 0.0
             },
-            seed: self.seed,
             mode: match (stream.hdr, output) {
                 (Some(_), Output::Normal) => 1,
                 (Some(_), Output::High(_)) => 2,
@@ -804,13 +817,13 @@ impl Filter {
             let gather = |steps: &Steps, from: &Option<ID3D11ShaderResourceView>| {
                 let (canvas, gathered) = steps.between.clone()?;
                 context.PSSetShaderResources(0, Some(std::slice::from_ref(from)));
-                context.PSSetShaderResources(3, Some(&[Some(steps.readings.clone())]));
+                context.PSSetShaderResources(3, Some(std::slice::from_ref(&steps.readings)));
                 paint(&self.gather, canvas, steps.plan.read());
                 Some(gathered)
             };
             if let Some(steps) = &fine {
                 let gathered = gather(steps, &views[1]);
-                last = [Some(steps.readings.clone()), gathered];
+                last = [steps.readings.clone(), gathered];
             }
             views.push(gather(&picture, &views[0]));
             views.extend(last);

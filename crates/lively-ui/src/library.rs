@@ -109,14 +109,51 @@ pub fn scan(
 }
 
 /// Bytes used by the files below `folder`; links are not followed.
+/// Results are cached briefly keyed by folder path and directory modification time.
 pub fn folder_size(folder: &Path) -> u64 {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant, SystemTime},
+    };
+    const CACHE_TTL: Duration = Duration::from_secs(5);
+    const MAX_ENTRIES: usize = 512;
+    type Cache = HashMap<PathBuf, (Option<SystemTime>, Instant, u64)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    let modified = std::fs::metadata(folder)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let now = Instant::now();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&(cached_mtime, cached_at, bytes)) = guard.get(folder)
+        && cached_mtime == modified
+        && now.saturating_duration_since(cached_at) < CACHE_TTL
+    {
+        return bytes;
+    }
+    let bytes = folder_size_uncached(folder);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_ENTRIES {
+            guard.retain(|_, (_, at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
+            if guard.len() >= MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(folder.to_path_buf(), (modified, now, bytes));
+    }
+    bytes
+}
+
+fn folder_size_uncached(folder: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
     };
     entries
         .filter_map(Result::ok)
         .map(|entry| match entry.metadata() {
-            Ok(meta) if meta.is_dir() => folder_size(&entry.path()),
+            Ok(meta) if meta.is_dir() => folder_size_uncached(&entry.path()),
             Ok(meta) if meta.is_file() => meta.len(),
             _ => 0,
         })
@@ -179,5 +216,25 @@ pub fn reveal_target(entry: &LibraryEntry) -> PathBuf {
         PathBuf::from(&entry.file)
     } else {
         PathBuf::from(&entry.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_size_counts_nested_files_and_updates_on_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![0u8; 100]).unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.bin"), vec![0u8; 250]).unwrap();
+        assert_eq!(folder_size(dir.path()), 350);
+        // Second call hits the mtime cache.
+        assert_eq!(folder_size(dir.path()), 350);
+        // Adding a file directly in the folder updates its mtime and refreshes the total.
+        std::fs::write(dir.path().join("c.bin"), vec![0u8; 50]).unwrap();
+        assert_eq!(folder_size(dir.path()), 400);
     }
 }

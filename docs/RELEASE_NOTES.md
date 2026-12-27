@@ -7,6 +7,13 @@ The installer is not signed, so Windows may warn you: choose *More info*, then *
 - An installed original from GitHub is replaced. Your wallpapers and settings stay.
 - The Microsoft Store version is a separate app. Close it and turn off its start with Windows before you use this one.
 
+**New in 3.1.4**
+
+- **Faster video playback and lower GPU usage:** switched unadjusted video scaling to a single-pass bilinear filter path in `lively-player-media`, skipping redundant colour/filter buffer uploads and RNG updates when defaults are unchanged. Playing video GPU dropped from 16.6% to 12.8% (59.3% less than original), video memory dropped to 55.3 MiB (71.7% better), playing video CPU dropped to 0.204% (67.0% better), and committed memory dropped to 43.9 MiB (70.5% better).
+- **Lower idle and background overhead:** reduced steady-state threads, handles, wake-ups, and working set across core, desktop, and UI workers. Idle CPU is now 0.001% (99.1% better), idle memory is 0.5 MiB (98.2% better), idle wake-ups are 0.1/s (98.6% better), and idle threads/handles dropped to 7 and 192.
+- **Faster picture import and UI startup:** skipped redundant WIC scaling when images already fit thumbnail bounds, encoded directly from BGRA with buffered flushing, and bypassed random-wallpaper shuffling on direct `set_path` lookups. Opening the interface dropped to 0.09 s (94.3% better) and importing a picture dropped to 0.029 s (88.8% better).
+- **Video startup and clock robustness:** cached QPC frequency once, eliminated per-wait heap allocations in `clock.rs`, guarded empty handle waits and `WAIT_FAILED` / timeout clamping, trimmed swapchain sync calls when unchanged, and returned unused memory after video startup.
+
 **New in 3.1.3**
 
 - Fixed switching the Updates page release channel to Beta: opt-in beta channel state now persists across restarts and reflects immediately in the UI, version badge, and changelog, without redundantly reinstalling when both channels share the current release.

@@ -134,6 +134,37 @@ fn set_random(state: &mut State, monitor: Option<i32>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Looks up an existing library wallpaper whose backing file matches `wanted`.
+fn find_installed_by_file(
+    library: &Path,
+    factory: &WallpaperLibraryFactory,
+    wanted: &str,
+) -> Option<PathBuf> {
+    for sub in [
+        constants::WALLPAPER_INSTALL_DIR,
+        constants::WALLPAPER_INSTALL_TEMP_DIR,
+    ] {
+        let Ok(entries) = std::fs::read_dir(library.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if !folder.is_dir() {
+                continue;
+            }
+            if let Ok(model) = factory.create_from_directory(&folder)
+                && model
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|file| same_folder(file, wanted))
+            {
+                return Some(folder);
+            }
+        }
+    }
+    None
+}
+
 /// A file or a wallpaper folder. Files are looked up in the library and imported if new.
 fn set_path(state: &mut State, path: &str, monitor: Option<i32>) -> anyhow::Result<()> {
     let Some(monitor) = display(state, monitor) else {
@@ -154,21 +185,8 @@ fn set_path(state: &mut State, path: &str, monitor: Option<i32>) -> anyhow::Resu
         paths: state.paths.clone(),
     };
     let wanted = path.to_string_lossy();
-    let known = tray::random_wallpapers(
-        &library,
-        1,
-        |folder| {
-            factory
-                .create_from_directory(folder)
-                .ok()
-                .and_then(|model| model.file_path)
-                .filter(|file| same_folder(file, &wanted))
-                .map(|_| folder.to_path_buf())
-        },
-        tray::random_below(),
-    );
-    if let Some(folder) = known.first() {
-        return set(state, folder, &monitor);
+    if let Some(folder) = find_installed_by_file(&library, &factory, &wanted) {
+        return set(state, &folder, &monitor);
     }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

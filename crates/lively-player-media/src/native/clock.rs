@@ -1,9 +1,9 @@
 //! The time the picture is at, and what threads sleep on.
 
 use super::media::SECOND;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice2;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -13,15 +13,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR, Result};
 
+fn qpc_frequency() -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut frequency = 0;
+        // SAFETY: writable output; QueryPerformanceFrequency is constant after boot.
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut frequency);
+        }
+        frequency.max(1)
+    })
+}
+
 /// Now, in 100 ns as Windows' sound streams report it.
 fn now() -> i64 {
-    let (mut count, mut frequency) = (0, 0);
-    // SAFETY: writable outputs. Neither call can fail on a supported Windows.
+    let mut count = 0;
+    // SAFETY: writable output. Cannot fail on supported Windows.
     unsafe {
         let _ = QueryPerformanceCounter(&mut count);
-        let _ = QueryPerformanceFrequency(&mut frequency);
     }
-    (i128::from(count) * i128::from(SECOND) / i128::from(frequency.max(1))) as i64
+    (i128::from(count) * i128::from(SECOND) / i128::from(qpc_frequency())) as i64
 }
 
 /// Time on a line that never ends: a file that starts over goes on with its next round.
@@ -182,10 +193,25 @@ impl Handle {
     }
 }
 
-/// Sleep until one of the handles is set. Returns false if the time was over first.
+/// Sleep until one of the handles is set. Returns false if the time was over first or the wait failed.
 pub fn wait(handles: &[&Handle], limit: Option<Duration>) -> bool {
-    let handles: Vec<_> = handles.iter().map(|handle| handle.0).collect();
-    let limit = limit.map_or(INFINITE, |limit| limit.as_millis() as u32);
-    // SAFETY: live handles.
-    unsafe { WaitForMultipleObjects(&handles, false, limit) != WAIT_TIMEOUT }
+    if handles.is_empty() {
+        return false;
+    }
+    let limit = limit.map_or(INFINITE, |limit| {
+        limit.as_millis().min(INFINITE.saturating_sub(1) as u128) as u32
+    });
+    let result = if handles.len() <= 4 {
+        let mut stack = [HANDLE::default(); 4];
+        for (slot, handle) in stack.iter_mut().zip(handles) {
+            *slot = handle.0;
+        }
+        // SAFETY: live handles.
+        unsafe { WaitForMultipleObjects(&stack[..handles.len()], false, limit) }
+    } else {
+        let handles: Vec<_> = handles.iter().map(|handle| handle.0).collect();
+        // SAFETY: live handles.
+        unsafe { WaitForMultipleObjects(&handles, false, limit) }
+    };
+    result != WAIT_TIMEOUT && result != WAIT_FAILED
 }

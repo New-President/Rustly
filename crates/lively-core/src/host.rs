@@ -527,6 +527,7 @@ pub fn run() -> anyhow::Result<()> {
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let (native_sender, native_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (web_sender, web_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (audio_tx, audio_rx) = tokio::sync::watch::channel(None);
     let (watchdog_commands, watchdog_receiver) = tokio::sync::mpsc::unbounded_channel();
     let browser_log = profile.paths().temp_cef_dir.join("logfile.txt");
     let player = std::env::var_os("LIVELY_WEB_PLAYER")
@@ -576,6 +577,7 @@ pub fn run() -> anyhow::Result<()> {
                             move |event| events.player_event(event),
                         )
                         .with_browser_log(browser_log)
+                        .with_audio(audio_rx)
                         .with_session(session);
                         let _ = ready.send(true);
                         let _wake = WakeMain(thread);
@@ -767,7 +769,8 @@ pub fn run() -> anyhow::Result<()> {
                 &wallpapers.displays,
             );
         }
-        let mut telemetry = crate::telemetry::Telemetry::new(&state.settings, web_sender);
+        let mut telemetry = crate::telemetry::Telemetry::new(&state.settings, web_sender)
+            .with_audio_watch(audio_tx);
         if !exclusive && let Some(wallpapers) = state.wallpapers.as_mut() {
             for error in
                 wallpapers.restore(&state.layouts, &state.paths, &state.settings, no_desktop)
@@ -1722,7 +1725,7 @@ pub fn run() -> anyhow::Result<()> {
                     .as_ref()
                     .is_some_and(|w| !w.running.is_empty()),
                 state.manual_pause,
-                !(msg.message == WM_TIMER && msg.wParam.0 == crate::playback::TIMER),
+                playback_message_wakes(&msg),
             )?;
             if state.manual_pause != manual_pause
                 && let Some(wallpapers) = state.wallpapers.as_mut()
@@ -2027,6 +2030,12 @@ fn handle_explorer_actions(
         tracing::warn!(%error, "cannot save the layout after Explorer restarted");
     }
     Ok(outcome)
+}
+
+pub(crate) fn playback_message_wakes(msg: &MSG) -> bool {
+    !(msg.message == WM_TIMER && msg.wParam.0 == crate::playback::TIMER)
+        && msg.message != WM_INPUT
+        && msg.message != crate::input::FLUSH
 }
 
 pub(crate) fn telemetry_players<'a>(
@@ -5210,5 +5219,49 @@ mod tests {
             on_disk_layouts[0].lively_info_path.as_deref(),
             Some(r"C:\OldLib\wallpapers\a\LivelyInfo.json")
         );
+    }
+
+    #[test]
+    fn raw_input_and_flush_messages_do_not_wake_playback_monitor() {
+        let msg = |message: u32, wparam: usize| MSG {
+            message,
+            wParam: WPARAM(wparam),
+            ..Default::default()
+        };
+        assert!(!playback_message_wakes(&msg(
+            WM_TIMER,
+            crate::playback::TIMER
+        )));
+        assert!(!playback_message_wakes(&msg(WM_INPUT, 0)));
+        assert!(!playback_message_wakes(&msg(crate::input::FLUSH, 0)));
+        assert!(playback_message_wakes(&msg(WM_TIMER, 1)));
+        assert!(playback_message_wakes(&msg(WM_DISPLAYCHANGE, 0)));
+    }
+
+    #[test]
+    fn settings_wire_round_trip_preserves_none_and_non_wire_fields() {
+        let mut model = lively_models::SettingsModel {
+            app_version: Some("3.1.3".into()),
+            application_theme_background_path: None,
+            is_beta_opt_in: true,
+            audio_volume_global: 42,
+            process_monitor_grid_tile_size: 75,
+            ..Default::default()
+        };
+        model
+            .extra
+            .insert("CustomKey".into(), serde_json::json!(123));
+
+        let wire = settings_to_wire(&model);
+        assert_eq!(wire.app_version, "3.1.3");
+        assert!(wire.test_build);
+        assert_eq!(wire.audio_volume_global, 42);
+        assert_eq!(wire.application_theme_background_path, "");
+
+        let back = settings_from_wire(wire, &model).unwrap();
+        assert_eq!(back, model);
+        assert_eq!(back.application_theme_background_path, None);
+        assert_eq!(back.process_monitor_grid_tile_size, 75);
+        assert_eq!(back.extra.get("CustomKey"), Some(&serde_json::json!(123)));
     }
 }

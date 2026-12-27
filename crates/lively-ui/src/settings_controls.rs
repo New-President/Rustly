@@ -764,42 +764,75 @@ pub fn edit(
     resources: &Resources,
     context: &Context,
 ) -> Result<SettingsModel, UiError> {
-    let mut data = serde_json::to_value(settings)?;
     let invalid = || UiError(format!("Invalid value for {key}: {input}"));
-    // Settings edited outside the pages (control panel, library, window).
-    let extra = match key {
-        "WallpaperArrangement" | "ScreensaverArragement" => Some((0..=2, false)),
-        "ScreensaverType" => Some((0..=1, false)),
-        "RememberSelectedScreen" | "ControlPanelOpened" | "IsFirstRun" | "IsUpdatedNotify" => {
-            Some((0..=1, true))
-        }
-        _ => None,
-    };
-    if let Some((range, boolean)) = extra {
-        data[key] = if boolean {
-            json!(input.parse::<bool>().map_err(|_| invalid())?)
-        } else {
+    // Settings edited outside the pages (control panel, library, window): mutate typed fields
+    // directly without serializing the entire SettingsModel through serde_json::Value.
+    match key {
+        "WallpaperArrangement" => {
             let value: i32 = input.parse().map_err(|_| invalid())?;
-            if !range.contains(&value) {
+            if !(0..=2).contains(&value) {
                 return Err(invalid());
             }
-            json!(value)
-        };
-        return Ok(serde_json::from_value(data)?);
+            let mut next = settings.clone();
+            next.wallpaper_arrangement = lively_models::WallpaperArrangement(value);
+            return Ok(next);
+        }
+        "ScreensaverArragement" => {
+            let value: i32 = input.parse().map_err(|_| invalid())?;
+            if !(0..=2).contains(&value) {
+                return Err(invalid());
+            }
+            let mut next = settings.clone();
+            next.screensaver_arragement = lively_models::WallpaperArrangement(value);
+            return Ok(next);
+        }
+        "ScreensaverType" => {
+            let value: i32 = input.parse().map_err(|_| invalid())?;
+            if !(0..=1).contains(&value) {
+                return Err(invalid());
+            }
+            let mut next = settings.clone();
+            next.screensaver_type = lively_models::ScreensaverType(value);
+            return Ok(next);
+        }
+        "RememberSelectedScreen" => {
+            let mut next = settings.clone();
+            next.remember_selected_screen = input.parse().map_err(|_| invalid())?;
+            return Ok(next);
+        }
+        "ControlPanelOpened" => {
+            let mut next = settings.clone();
+            next.control_panel_opened = input.parse().map_err(|_| invalid())?;
+            return Ok(next);
+        }
+        "IsFirstRun" => {
+            let mut next = settings.clone();
+            next.is_first_run = input.parse().map_err(|_| invalid())?;
+            return Ok(next);
+        }
+        "IsUpdatedNotify" => {
+            let mut next = settings.clone();
+            next.is_updated_notify = input.parse().map_err(|_| invalid())?;
+            return Ok(next);
+        }
+        "SavedURL" => {
+            let mut next = settings.clone();
+            next.saved_url = Some(input.to_owned());
+            return Ok(next);
+        }
+        "SelectedDisplay" => {
+            let screen = context
+                .displays
+                .iter()
+                .find(|d| d.device_id == input)
+                .ok_or_else(invalid)?;
+            let mut next = settings.clone();
+            next.selected_display = Some(display_model(screen));
+            return Ok(next);
+        }
+        _ => {}
     }
-    if key == "SavedURL" {
-        data[key] = json!(input);
-        return Ok(serde_json::from_value(data)?);
-    }
-    if key == "SelectedDisplay" {
-        let screen = context
-            .displays
-            .iter()
-            .find(|d| d.device_id == input)
-            .ok_or_else(invalid)?;
-        data[key] = serde_json::to_value(display_model(screen))?;
-        return Ok(serde_json::from_value(data)?);
-    }
+    let mut data = serde_json::to_value(settings)?;
     let row = PAGES
         .iter()
         .flat_map(|page| controls(settings, page, resources, context))

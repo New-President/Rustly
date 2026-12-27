@@ -24,6 +24,8 @@ struct Coverage {
     previous: Option<Vec<(isize, Rectangle, bool)>>,
     grid_settings: Option<(i32, u64)>,
     grid: CoverageGrid,
+    window_monitors: Vec<i64>,
+    scratch: Vec<WindowSnapshot>,
 }
 impl Coverage {
     fn refresh(
@@ -31,7 +33,7 @@ impl Coverage {
         displays: &mut [DisplayState],
         settings: &SettingsModel,
         next: Vec<(isize, Rectangle, bool)>,
-        on_display: impl Fn(isize, &DisplayMonitor) -> bool,
+        mut monitor_of: impl FnMut(isize) -> i64,
     ) {
         let grid_settings = (settings.process_monitor_algorithm == ProcessMonitorAlgorithm::grid)
             .then_some((
@@ -43,26 +45,32 @@ impl Coverage {
         if self.previous.as_ref() == Some(&next) && self.grid_settings == grid_settings {
             return;
         }
+        self.window_monitors.clear();
+        self.window_monitors
+            .extend(next.iter().map(|(handle, _, _)| monitor_of(*handle)));
         for display in displays {
-            let windows: Vec<_> = next
-                .iter()
-                .filter(|(handle, _, _)| on_display(*handle, &display.display))
-                .map(|(_, bounds, maximized)| WindowSnapshot {
-                    bounds: *bounds,
-                    maximized: *maximized,
-                })
-                .collect();
-            display.has_windows = !windows.is_empty();
+            let target = display.display.h_monitor.value;
+            self.scratch.clear();
+            self.scratch.extend(
+                next.iter()
+                    .zip(self.window_monitors.iter().copied())
+                    .filter(|(_, monitor)| *monitor == target)
+                    .map(|((_, bounds, maximized), _)| WindowSnapshot {
+                        bounds: *bounds,
+                        maximized: *maximized,
+                    }),
+            );
+            display.has_windows = !self.scratch.is_empty();
             display.covered = if grid_settings.is_some() {
                 self.grid.is_display_covered_by_window_grid(
-                    &windows,
+                    &self.scratch,
                     display.display.working_area,
                     settings.process_monitor_grid_tile_size,
                     settings.process_monitor_grid_tile_coverage_threshold,
                 )
             } else {
                 lively_common::window::is_display_covered_by_any_window(
-                    &windows,
+                    &self.scratch,
                     display.display.working_area,
                     0.95,
                 )
@@ -208,18 +216,14 @@ impl PlaybackMonitor {
                     })
                 })
                 .collect();
-            self.coverage.refresh(
-                &mut self.state.displays,
-                settings,
-                next,
-                |handle, display| {
+            self.coverage
+                .refresh(&mut self.state.displays, settings, next, |handle| {
                     // SAFETY: Read-only monitor query on a borrowed window; no ownership transfer.
                     let monitor = unsafe {
                         MonitorFromWindow(HWND(handle as *mut _), MONITOR_DEFAULTTONEAREST)
                     };
-                    monitor.0 as i64 == display.h_monitor.value
-                },
-            );
+                    monitor.0 as i64
+                });
         }
         if algorithm == ProcessMonitorAlgorithm::foreground {
             self.state.foreground_valid = platform::is_visible_top_level_window(foreground);
@@ -278,18 +282,20 @@ mod tests {
     use crate::contract::{PlaybackCommand, Target};
 
     fn display(x: i32) -> DisplayState {
+        let mut display = DisplayMonitor {
+            device_id: Some(x.to_string()),
+            bounds: Rectangle::new(x, 0, 1000, 1000),
+            working_area: Rectangle::new(x, 0, 1000, 950),
+            ..Default::default()
+        };
+        display.h_monitor.value = i64::from(x) + 1;
         DisplayState {
-            display: DisplayMonitor {
-                device_id: Some(x.to_string()),
-                bounds: Rectangle::new(x, 0, 1000, 1000),
-                working_area: Rectangle::new(x, 0, 1000, 950),
-                ..Default::default()
-            },
+            display,
             ..Default::default()
         }
     }
-    fn on(handle: isize, display: &DisplayMonitor) -> bool {
-        (handle < 100) == (display.bounds.x == 0)
+    fn monitor_of(handle: isize) -> i64 {
+        if handle < 100 { 1 } else { 1001 }
     }
 
     #[test]
@@ -303,19 +309,50 @@ mod tests {
         let full = vec![(1, Rectangle::new(0, 0, 1000, 950), false)];
         monitor
             .coverage
-            .refresh(&mut displays, &settings, full.clone(), on);
+            .refresh(&mut displays, &settings, full.clone(), monitor_of);
         assert!(displays[0].covered && displays[0].has_windows);
         assert!(!displays[1].covered && !displays[1].has_windows);
         // The same windows are evaluated again after invalidation.
         displays[0].covered = false;
         monitor.invalidate();
-        monitor.coverage.refresh(&mut displays, &settings, full, on);
+        monitor
+            .coverage
+            .refresh(&mut displays, &settings, full, monitor_of);
         assert!(displays[0].covered);
         monitor.invalidate();
         monitor
             .coverage
-            .refresh(&mut displays, &settings, Vec::new(), on);
+            .refresh(&mut displays, &settings, Vec::new(), monitor_of);
         assert!(!displays[0].covered && !displays[0].has_windows);
+    }
+
+    #[test]
+    fn coverage_queries_monitor_once_per_window_across_multiple_displays() {
+        let mut coverage = Coverage::default();
+        let mut displays = [display(0), display(1000), display(2000)];
+        let settings = SettingsModel::default();
+        let windows = vec![
+            (1, Rectangle::new(0, 0, 1000, 950), false),
+            (2, Rectangle::new(0, 0, 200, 200), false),
+            (101, Rectangle::new(1000, 0, 500, 500), false),
+            (102, Rectangle::new(1000, 0, 1000, 950), false),
+            (201, Rectangle::new(2000, 0, 100, 100), false),
+        ];
+        let mut queries = 0usize;
+        coverage.refresh(&mut displays, &settings, windows, |handle| {
+            queries += 1;
+            if handle < 100 {
+                1
+            } else if handle < 200 {
+                1001
+            } else {
+                2001
+            }
+        });
+        assert_eq!(queries, 5, "MonitorFromWindow should run once per window");
+        assert!(displays[0].covered && displays[0].has_windows);
+        assert!(displays[1].covered && displays[1].has_windows);
+        assert!(!displays[2].covered && displays[2].has_windows);
     }
 
     #[test]
@@ -331,7 +368,7 @@ mod tests {
         let mut displays = [display(0)];
         let mut covered = |json: &str| {
             let settings: SettingsModel = lively_models::from_slice(json.as_bytes()).unwrap();
-            coverage.refresh(&mut displays, &settings, windows.clone(), on);
+            coverage.refresh(&mut displays, &settings, windows.clone(), monitor_of);
             displays[0].covered
         };
         // 1 = all, 3 = grid (2 is gamemode). Defaults: 50 px tiles, 5% allowed uncovered.

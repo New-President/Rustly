@@ -2,6 +2,7 @@
 //! GitHub and made into one page without scripts in the colours of the interface.
 use crate::UiError;
 use serde::Deserialize;
+use std::sync::OnceLock;
 
 /// GitHub's list of the releases, newest first.
 pub const RELEASES_URL: &str =
@@ -19,31 +20,77 @@ pub struct Release {
     pub body_html: Option<String>,
 }
 
+struct FetchJob {
+    url: String,
+    reply: std::sync::mpsc::SyncSender<Result<Vec<Release>, UiError>>,
+}
+
+fn fetch_sender() -> Result<&'static std::sync::mpsc::Sender<FetchJob>, UiError> {
+    static SENDER: OnceLock<Result<std::sync::mpsc::Sender<FetchJob>, String>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<FetchJob>();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let build_client = |https_only: bool| {
+                reqwest::Client::builder()
+                    .user_agent(concat!("Lively/", env!("CARGO_PKG_VERSION")))
+                    .timeout(std::time::Duration::from_secs(20))
+                    .https_only(https_only)
+                    .build()
+                    .map_err(|e| e.to_string())
+            };
+            let https_client = build_client(true)?;
+            let any_client = build_client(false)?;
+            std::thread::Builder::new()
+                .name("lively-changelog-http".into())
+                .spawn(move || {
+                    for job in rx {
+                        // Only the window test has another address.
+                        let http = if job.url == RELEASES_URL {
+                            &https_client
+                        } else {
+                            &any_client
+                        };
+                        let result = runtime.block_on(async {
+                            let bytes = http
+                                .get(&job.url)
+                                .header("Accept", "application/vnd.github.html+json")
+                                .send()
+                                .await
+                                .map_err(|e| UiError(e.to_string()))?
+                                .error_for_status()
+                                .map_err(|e| UiError(e.to_string()))?
+                                .bytes()
+                                .await
+                                .map_err(|e| UiError(e.to_string()))?;
+                            Ok(serde_json::from_slice(&bytes)?)
+                        });
+                        let _ = job.reply.send(result);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(|e| UiError(e.clone()))
+}
+
 /// Fetch the releases. It waits for the network, so it is not for the UI thread.
 pub fn fetch(url: &str) -> Result<Vec<Release>, UiError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| UiError(e.to_string()))?;
-    // Only the window test has another address.
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("Lively/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(20))
-        .https_only(url == RELEASES_URL)
-        .build()
-        .map_err(|e| UiError(e.to_string()))?;
-    let bytes = runtime
-        .block_on(async {
-            http.get(url)
-                .header("Accept", "application/vnd.github.html+json")
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await
+    let sender = fetch_sender()?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    sender
+        .send(FetchJob {
+            url: url.to_owned(),
+            reply: reply_tx,
         })
-        .map_err(|e| UiError(e.to_string()))?;
-    Ok(serde_json::from_slice(&bytes)?)
+        .map_err(|_| UiError("changelog worker stopped".into()))?;
+    reply_rx
+        .recv()
+        .map_err(|_| UiError("changelog worker dropped reply".into()))?
 }
 
 fn escape(text: &str) -> String {

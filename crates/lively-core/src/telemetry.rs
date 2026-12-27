@@ -4,20 +4,34 @@ use lively_sysinfo::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, watch};
+
+/// Pre-formatted audio spectrum frame shared across all subscribed web wallpapers.
+/// Delivered over a `watch` channel so stalled consumers automatically coalesce to the latest frame
+/// without unbounded queueing or per-sample `serde_json::Value` heap allocations.
+#[derive(Debug, Clone)]
+pub struct AudioFrame {
+    pub targets: Vec<String>,
+    pub array_json: String,
+}
+
+/// Format 128 spectrum samples directly into a compact JSON array string (`[0.0,0.125,...]`)
+/// via `serde_json`'s fast float serializer without allocating 128 `serde_json::Value` items.
+pub fn format_audio_array(frame: &[f64; 128]) -> String {
+    let mut clean = [0.0f64; 128];
+    for (dst, &src) in clean.iter_mut().zip(frame.iter()) {
+        if src.is_finite() {
+            *dst = src;
+        }
+    }
+    serde_json::to_string(clean.as_slice()).unwrap_or_else(|_| "[]".into())
+}
+
 #[derive(Default)]
 struct Targets {
     hardware: Vec<String>,
     audio: Vec<String>,
     track: Vec<String>,
-}
-impl Targets {
-    fn matches(&self, hardware: &[&str], audio: &[&str], track: &[&str]) -> bool {
-        let same = |have: &[String], want: &[&str]| {
-            have.len() == want.len() && have.iter().zip(want).all(|(a, b)| a == b)
-        };
-        same(&self.hardware, hardware) && same(&self.audio, audio) && same(&self.track, track)
-    }
 }
 type HardwareSubscription = CallbackSubscription<Result<HardwareUsage, String>>;
 type AudioSubscription = CallbackSubscription<Result<[f64; 128], String>>;
@@ -37,8 +51,12 @@ pub struct Telemetry {
     hardware_subscription: Option<HardwareSubscription>,
     audio_subscription: Option<AudioSubscription>,
     track_subscription: Option<TrackSubscription>,
+    /// Main-thread shadow of `targets` so unchanged main-loop ticks do zero heap allocations
+    /// and zero `RwLock` acquisitions.
+    cached: Targets,
     targets: Arc<RwLock<Targets>>,
     sender: UnboundedSender<Value>,
+    audio_watch: Option<watch::Sender<Option<Arc<AudioFrame>>>>,
 }
 impl Telemetry {
     pub fn new(settings: &lively_models::SettingsModel, sender: UnboundedSender<Value>) -> Self {
@@ -51,9 +69,18 @@ impl Telemetry {
             hardware_subscription: None,
             audio_subscription: None,
             track_subscription: None,
+            cached: Targets::default(),
             targets: Arc::new(RwLock::new(Targets::default())),
             sender,
+            audio_watch: None,
         }
+    }
+    /// Deliver audio spectrum frames over a bounded/latest-value `watch` channel instead of the
+    /// unbounded command channel.
+    #[must_use]
+    pub fn with_audio_watch(mut self, sender: watch::Sender<Option<Arc<AudioFrame>>>) -> Self {
+        self.audio_watch = Some(sender);
+        self
     }
     /// AUD-06: capture from the chosen device as soon as the setting is saved. The next refresh
     /// subscribes again if a wallpaper listens.
@@ -72,35 +99,99 @@ impl Telemetry {
         &mut self,
         wallpapers: impl IntoIterator<Item = &'a crate::wallpapers::Wallpapers>,
     ) {
-        // Runs on every message of the main loop, so nothing is copied or locked for writing
-        // while the targets stay the same.
-        let (mut hardware, mut audio, mut track) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, running) in wallpapers.into_iter().flat_map(|w| &w.running) {
+        // Runs on every message of the main loop: compare against the main-thread shadow copy
+        // first so steady-state ticks allocate nothing and take no locks.
+        let mut sources = [None; 8];
+        let mut extra_sources = Vec::new();
+        let mut count = 0usize;
+        for w in wallpapers {
+            if count < sources.len() {
+                sources[count] = Some(w);
+                count += 1;
+            } else {
+                extra_sources.push(w);
+            }
+        }
+        let iter_running = || {
+            sources[..count]
+                .iter()
+                .flatten()
+                .copied()
+                .chain(extra_sources.iter().copied())
+                .flat_map(|w| &w.running)
+        };
+
+        let (mut hi, mut ai, mut ti) = (0usize, 0usize, 0usize);
+        let mut unchanged = true;
+        for (id, running) in iter_running() {
             if running.ready && !running.paused {
                 if running.hardware {
-                    hardware.push(id.as_str());
+                    if self.cached.hardware.get(hi).map(String::as_str) != Some(id.as_str()) {
+                        unchanged = false;
+                        break;
+                    }
+                    hi += 1;
                 }
                 if running.audio {
-                    audio.push(id.as_str());
+                    if self.cached.audio.get(ai).map(String::as_str) != Some(id.as_str()) {
+                        unchanged = false;
+                        break;
+                    }
+                    ai += 1;
                 }
                 if running.now_playing {
-                    track.push(id.as_str());
+                    if self.cached.track.get(ti).map(String::as_str) != Some(id.as_str()) {
+                        unchanged = false;
+                        break;
+                    }
+                    ti += 1;
                 }
             }
         }
-        let demand = (!hardware.is_empty(), !audio.is_empty(), !track.is_empty());
-        let unchanged = self
-            .targets
-            .read()
-            .is_ok_and(|targets| targets.matches(&hardware, &audio, &track));
-        if !unchanged && let Ok(mut targets) = self.targets.write() {
-            let owned = |ids: Vec<&str>| ids.into_iter().map(str::to_owned).collect();
-            *targets = Targets {
-                hardware: owned(hardware),
-                audio: owned(audio),
-                track: owned(track),
-            };
+        if unchanged
+            && hi == self.cached.hardware.len()
+            && ai == self.cached.audio.len()
+            && ti == self.cached.track.len()
+        {
+            let demand = (
+                !self.cached.hardware.is_empty(),
+                !self.cached.audio.is_empty(),
+                !self.cached.track.is_empty(),
+            );
+            if demand.0 == self.hardware_subscription.is_some()
+                && demand.1 == self.audio_subscription.is_some()
+                && demand.2 == self.track_subscription.is_some()
+            {
+                return;
+            }
+        } else {
+            self.cached.hardware.clear();
+            self.cached.audio.clear();
+            self.cached.track.clear();
+            for (id, running) in iter_running() {
+                if running.ready && !running.paused {
+                    if running.hardware {
+                        self.cached.hardware.push(id.clone());
+                    }
+                    if running.audio {
+                        self.cached.audio.push(id.clone());
+                    }
+                    if running.now_playing {
+                        self.cached.track.push(id.clone());
+                    }
+                }
+            }
+            if let Ok(mut targets) = self.targets.write() {
+                targets.hardware.clone_from(&self.cached.hardware);
+                targets.audio.clone_from(&self.cached.audio);
+                targets.track.clone_from(&self.cached.track);
+            }
         }
+        let demand = (
+            !self.cached.hardware.is_empty(),
+            !self.cached.audio.is_empty(),
+            !self.cached.track.is_empty(),
+        );
         if !demand.0 {
             self.hardware_subscription = None;
         } else if self.hardware_subscription.is_none() {
@@ -123,11 +214,23 @@ impl Telemetry {
         } else if self.audio_subscription.is_none() {
             let targets = self.targets.clone();
             let sender = self.sender.clone();
+            let audio_watch = self.audio_watch.clone();
             self.audio_subscription = Some(self.audio.subscribe_with(move |event| match event {
                 Ok(frame) => {
                     if let Ok(targets) = targets.read() {
-                        for id in &targets.audio {
-                            let _ = sender.send(json!({"id":id,"audio":frame.as_slice()}));
+                        if targets.audio.is_empty() {
+                            return;
+                        }
+                        if let Some(watch) = &audio_watch {
+                            let array_json = format_audio_array(frame);
+                            let _ = watch.send_replace(Some(Arc::new(AudioFrame {
+                                targets: targets.audio.clone(),
+                                array_json,
+                            })));
+                        } else {
+                            for id in &targets.audio {
+                                let _ = sender.send(json!({"id":id,"audio":frame.as_slice()}));
+                            }
                         }
                     }
                 }
@@ -223,8 +326,10 @@ mod tests {
             hardware_subscription: None,
             audio_subscription: None,
             track_subscription: None,
+            cached: Targets::default(),
             targets: Arc::new(RwLock::new(Targets::default())),
             sender,
+            audio_watch: None,
         };
         telemetry.refresh(&wallpapers);
         let (mut hardware, mut audio, mut track) = (Vec::new(), Vec::new(), Vec::new());
@@ -274,8 +379,10 @@ mod tests {
             hardware_subscription: None,
             audio_subscription: None,
             track_subscription: None,
+            cached: Targets::default(),
             targets: Arc::new(RwLock::new(Targets::default())),
             sender: sender.clone(),
+            audio_watch: None,
         };
         let mut preview = Wallpapers::new(vec![], Box::new(WindowLayer), sender.clone());
         let mut wallpapers = Wallpapers::new(vec![], Box::new(WindowLayer), sender);
@@ -444,8 +551,10 @@ mod tests {
             hardware_subscription: None,
             audio_subscription: None,
             track_subscription: None,
+            cached: Targets::default(),
             targets: Arc::new(RwLock::new(Targets::default())),
             sender: sender.clone(),
+            audio_watch: None,
         };
         let mut wallpapers = Wallpapers::new(vec![], Box::new(WindowLayer), sender);
         for id in 1..=2 {
@@ -495,5 +604,21 @@ mod tests {
         wallpapers.running.clear();
         telemetry.refresh(&wallpapers);
         assert!(storage(&telemetry).0.is_empty());
+    }
+
+    #[test]
+    fn format_audio_array_matches_json_and_sanitizes_non_finite() {
+        let mut samples = [0.0f64; 128];
+        samples[0] = 0.5;
+        samples[1] = f64::NAN;
+        samples[2] = f64::INFINITY;
+        samples[127] = 1.25;
+        let json = format_audio_array(&samples);
+        let parsed: Vec<f64> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.len(), 128);
+        assert_eq!(parsed[0], 0.5);
+        assert_eq!(parsed[1], 0.0);
+        assert_eq!(parsed[2], 0.0);
+        assert_eq!(parsed[127], 1.25);
     }
 }

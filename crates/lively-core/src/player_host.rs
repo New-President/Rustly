@@ -221,6 +221,9 @@ pub struct WebHost {
     /// The file the player writes its browser log to (`--browser-log`), if any.
     browser_log: Option<PathBuf>,
     commands: mpsc::UnboundedReceiver<Value>,
+    audio:
+        Option<tokio::sync::watch::Receiver<Option<std::sync::Arc<crate::telemetry::AudioFrame>>>>,
+    audio_buf: Vec<u8>,
     emit: Box<dyn Fn(Value)>,
     desired: BTreeMap<String, Value>,
     deadlines: BTreeMap<String, Instant>,
@@ -247,6 +250,8 @@ impl WebHost {
             executable,
             browser_log: None,
             commands,
+            audio: None,
+            audio_buf: Vec::new(),
             emit: Box::new(emit),
             desired: BTreeMap::new(),
             deadlines: BTreeMap::new(),
@@ -272,6 +277,16 @@ impl WebHost {
     #[must_use]
     pub fn with_browser_log(mut self, path: PathBuf) -> Self {
         self.browser_log = Some(path);
+        self
+    }
+
+    /// Receive coalesced audio spectrum frames over a bounded `watch` channel.
+    #[must_use]
+    pub fn with_audio(
+        mut self,
+        audio: tokio::sync::watch::Receiver<Option<std::sync::Arc<crate::telemetry::AudioFrame>>>,
+    ) -> Self {
+        self.audio = Some(audio);
         self
     }
 
@@ -608,6 +623,32 @@ impl WebHost {
         Ok(())
     }
 
+    async fn write_audio(&mut self, frame: &crate::telemetry::AudioFrame) -> anyhow::Result<()> {
+        let Some(process) = self.process.as_mut() else {
+            return Ok(());
+        };
+        let Some(input) = process.input.as_mut() else {
+            return Ok(());
+        };
+        for id in &frame.targets {
+            if !self.desired.contains_key(id) {
+                continue;
+            }
+            self.audio_buf.clear();
+            self.audio_buf.extend_from_slice(br#"{"id":"#);
+            let _ = serde_json::to_writer(&mut self.audio_buf, id);
+            self.audio_buf.extend_from_slice(br#","audio":"#);
+            self.audio_buf
+                .extend_from_slice(frame.array_json.as_bytes());
+            self.audio_buf.extend_from_slice(b"}\n");
+            if input.write_all(&self.audio_buf).await.is_err() {
+                let _ = process.child.start_kill();
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run(mut self) -> anyhow::Result<()> {
         loop {
             let deadline = self
@@ -619,6 +660,7 @@ impl WebHost {
                 .min();
             let retry = self.retry;
             let process = self.process.as_mut();
+            let audio = self.audio.as_mut();
             tokio::select! {
                 biased;
                 () = self.session.ended() => break,
@@ -629,6 +671,19 @@ impl WebHost {
                     self.command(command).await?;
                     while let Ok(command) = self.commands.try_recv() {
                         self.command(command).await?;
+                    }
+                }
+                audio_changed = async {
+                    match audio {
+                        Some(rx) => rx.changed().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if audio_changed.is_none() {
+                        // Sender was dropped; stop polling the closed watch channel to avoid spinning.
+                        self.audio = None;
+                    } else if let Some(frame) = self.audio.as_ref().and_then(|rx| rx.borrow().clone()) {
+                        self.write_audio(&frame).await?;
                     }
                 }
                 line = async {

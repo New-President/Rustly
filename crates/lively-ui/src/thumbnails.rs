@@ -2,9 +2,9 @@
 use crate::UiError;
 use slint::{Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// A small picture. Its copies, and the images the window shows, share the same pixels.
@@ -81,11 +81,85 @@ struct Entry {
     accessed: u64,
     thumbnail: Thumbnail,
 }
+
+const DISK_MAGIC: &[u8; 4] = b"LTH1";
+
+fn disk_cache_key(path: &Path, modified: Option<SystemTime>, length: u64) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(path.to_string_lossy().as_bytes());
+    mix(&length.to_le_bytes());
+    if let Some(nanos) = modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+    {
+        mix(&nanos.to_le_bytes());
+    }
+    hash
+}
+
+fn read_disk_thumbnail(dir: &Path, key: u64) -> Option<Thumbnail> {
+    let bytes = std::fs::read(dir.join(format!("{key:016x}.lthumb"))).ok()?;
+    if bytes.len() < 13 || &bytes[0..4] != DISK_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let opaque = bytes[12];
+    let payload = &bytes[13..];
+    let pixels_count = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    match opaque {
+        1 if payload.len() == pixels_count.checked_mul(3)? => Some(Thumbnail {
+            width,
+            height,
+            pixels: Pixels::Opaque(SharedPixelBuffer::clone_from_slice(payload, width, height)),
+        }),
+        0 if payload.len() == pixels_count.checked_mul(4)? => Some(Thumbnail {
+            width,
+            height,
+            pixels: Pixels::Transparent(SharedPixelBuffer::clone_from_slice(
+                payload, width, height,
+            )),
+        }),
+        _ => None,
+    }
+}
+
+fn write_disk_thumbnail(dir: &Path, key: u64, thumbnail: &Thumbnail) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let opaque = u8::from(matches!(thumbnail.pixels, Pixels::Opaque(_)));
+    let payload = thumbnail.bytes();
+    let mut buf = Vec::with_capacity(13 + payload.len());
+    buf.extend_from_slice(DISK_MAGIC);
+    buf.extend_from_slice(&thumbnail.width.to_le_bytes());
+    buf.extend_from_slice(&thumbnail.height.to_le_bytes());
+    buf.push(opaque);
+    buf.extend_from_slice(payload);
+    let final_path = dir.join(format!("{key:016x}.lthumb"));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{key:016x}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp_path, &buf).is_ok() && std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
 pub struct ThumbnailCache {
     entries: HashMap<PathBuf, Entry>,
+    order: VecDeque<(PathBuf, u64)>,
     budget: usize,
     used: usize,
     clock: u64,
+    disk_dir: Option<PathBuf>,
 }
 impl Default for ThumbnailCache {
     fn default() -> Self {
@@ -96,13 +170,27 @@ impl ThumbnailCache {
     pub fn new(budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            order: VecDeque::new(),
             budget,
             used: 0,
             clock: 0,
+            disk_dir: None,
         }
+    }
+    pub fn with_disk_cache(mut self, dir: PathBuf) -> Self {
+        self.disk_dir = Some(dir);
+        self
     }
     pub fn bytes_used(&self) -> usize {
         self.used
+    }
+    fn touch_order(&mut self, path: &Path, clock: u64) {
+        self.order.push_back((path.to_path_buf(), clock));
+        if self.order.len() > self.entries.len().saturating_mul(4) + 64 {
+            let entries = &self.entries;
+            self.order
+                .retain(|(p, c)| entries.get(p).is_some_and(|e| e.accessed == *c));
+        }
     }
     pub fn load(&mut self, path: &Path) -> Result<Thumbnail, UiError> {
         let metadata = std::fs::metadata(path).map_err(|e| UiError(e.to_string()))?;
@@ -111,44 +199,62 @@ impl ThumbnailCache {
                 "Thumbnail must be a file smaller than 16 MiB".into(),
             ));
         }
+        let modified = metadata.modified().ok();
+        let length = metadata.len();
         self.clock += 1;
+        let clock = self.clock;
         if let Some(entry) = self.entries.get_mut(path)
-            && entry.modified == metadata.modified().ok()
-            && entry.length == metadata.len()
+            && entry.modified == modified
+            && entry.length == length
         {
-            entry.accessed = self.clock;
-            return Ok(entry.thumbnail.clone());
+            entry.accessed = clock;
+            let thumbnail = entry.thumbnail.clone();
+            self.touch_order(path, clock);
+            return Ok(thumbnail);
         }
         if let Some(stale) = self.entries.remove(path) {
             self.used -= stale.thumbnail.bytes().len();
         }
-        let thumbnail = decode(path, 320, 180)?;
+        let disk_key = self
+            .disk_dir
+            .as_ref()
+            .map(|_| disk_cache_key(path, modified, length));
+        let thumbnail = if let (Some(dir), Some(key)) = (&self.disk_dir, disk_key)
+            && let Some(cached) = read_disk_thumbnail(dir, key)
+        {
+            cached
+        } else {
+            let decoded = decode(path, 320, 180)?;
+            if let (Some(dir), Some(key)) = (&self.disk_dir, disk_key) {
+                write_disk_thumbnail(dir, key, &decoded);
+            }
+            decoded
+        };
         while self.used + thumbnail.bytes().len() > self.budget && !self.entries.is_empty() {
-            let oldest = self
+            let Some((oldest, queued_clock)) = self.order.pop_front() else {
+                break;
+            };
+            if self
                 .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.accessed)
-                .map(|(path, _)| path.clone())
-                .expect("cache is nonempty");
-            self.used -= self
-                .entries
-                .remove(&oldest)
-                .expect("selected cache entry exists")
-                .thumbnail
-                .bytes()
-                .len();
+                .get(&oldest)
+                .is_some_and(|entry| entry.accessed == queued_clock)
+                && let Some(removed) = self.entries.remove(&oldest)
+            {
+                self.used -= removed.thumbnail.bytes().len();
+            }
         }
         if thumbnail.bytes().len() <= self.budget {
             self.used += thumbnail.bytes().len();
             self.entries.insert(
                 path.to_path_buf(),
                 Entry {
-                    modified: metadata.modified().ok(),
-                    length: metadata.len(),
-                    accessed: self.clock,
+                    modified,
+                    length,
+                    accessed: clock,
                     thumbnail: thumbnail.clone(),
                 },
             );
+            self.touch_order(path, clock);
         }
         Ok(thumbnail)
     }
@@ -294,4 +400,44 @@ pub fn animation(path: &Path) -> Result<Vec<Frame>, UiError> {
         });
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_png(path: &Path, color: [u8; 3]) {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb(color));
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn lru_evicts_least_recently_used_and_disk_cache_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let c = dir.path().join("c.png");
+        write_png(&a, [255, 0, 0]);
+        write_png(&b, [0, 255, 0]);
+        write_png(&c, [0, 0, 255]);
+
+        // 16x16 RGB8 = 768 bytes per entry; budget holds 2 entries.
+        let mut cache = ThumbnailCache::new(1600).with_disk_cache(disk.clone());
+        let first_a = cache.load(&a).unwrap();
+        let _ = cache.load(&b).unwrap();
+        // Touch `a` so `b` becomes least recently used.
+        assert!(cache.load(&a).unwrap().is_same(&first_a));
+        // Loading `c` evicts `b`, keeping `a`.
+        let _ = cache.load(&c).unwrap();
+        assert!(cache.entries.contains_key(&a));
+        assert!(!cache.entries.contains_key(&b));
+        assert!(cache.entries.contains_key(&c));
+
+        // Fresh in-memory cache with the same disk cache directory loads from disk.
+        let mut cold = ThumbnailCache::new(8 * 1024 * 1024).with_disk_cache(disk);
+        let reloaded = cold.load(&a).unwrap();
+        assert_eq!((reloaded.width, reloaded.height), (16, 16));
+        assert_eq!(reloaded.bytes(), first_a.bytes());
+    }
 }

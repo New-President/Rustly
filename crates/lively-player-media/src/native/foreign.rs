@@ -142,7 +142,7 @@ impl Drop for Reader {
 
 impl Reader {
     fn open(path: &CString, sound: bool, device: Option<&ID3D11Device>) -> Result<Self> {
-        Self::open_with(path, sound, device, ROOM)
+        Self::open_with_threads(path, sound, device, ROOM, None)
     }
 
     /// `room`: as [`ROOM`], or 0 for as many pictures as any file can need.
@@ -152,14 +152,24 @@ impl Reader {
         device: Option<&ID3D11Device>,
         room: i32,
     ) -> Result<Self> {
+        Self::open_with_threads(path, sound, device, room, None)
+    }
+
+    fn open_with_threads(
+        path: &CString,
+        sound: bool,
+        device: Option<&ID3D11Device>,
+        room: i32,
+        threads_override: Option<i32>,
+    ) -> Result<Self> {
         let bridge = Bridge::get()?;
         let (mut info, mut error) = (Info::default(), 0);
         // With more than one thread FFmpeg takes more of the graphics card's memory.
-        let threads = if sound || device.is_some() {
+        let threads = threads_override.unwrap_or(if sound || device.is_some() {
             1
         } else {
             THREADS
-        };
+        });
         let device = device.map_or(std::ptr::null_mut(), |device| device.as_raw());
         // SAFETY: the path ends in a zero, the device is live or null, the outputs are writable.
         let handle = unsafe {
@@ -383,6 +393,19 @@ impl Foreign {
         Ok(Self {
             path,
             device: Mutex::new(device.cloned()),
+            kind: stream(&first.info),
+            first: Mutex::new(Some(first)),
+        })
+    }
+
+    /// Opens with a single software thread for the one-frame early preview, avoiding multi-thread
+    /// FFmpeg heap arena allocations before hardware decode takes over.
+    pub fn open_preview(path: &str) -> Result<Self> {
+        let path = CString::new(path).map_err(|_| E_INVALIDARG)?;
+        let first = Reader::open_with_threads(&path, false, None, ROOM, Some(1))?;
+        Ok(Self {
+            path,
+            device: Mutex::new(None),
             kind: stream(&first.info),
             first: Mutex::new(Some(first)),
         })

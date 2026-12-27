@@ -9,73 +9,73 @@ Other parts are WebView2, and mpv or VLC where a wallpaper uses them; this proje
 
 | Line | Original | Rewrite | % better | Our code | Other parts |
 |---|---:|---:|---:|---:|---:|
-| CPU, % of the PC: idle | 0.106 | 0.005 | 95.4 | 0.005 | 0.000 |
-| CPU, % of the PC: web wallpaper playing | 1.362 | 1.221 | 10.3 | 0.009 | 1.212 |
-| CPU, % of the PC: web wallpaper paused | 1.289 | 0.051 | 96.0 | 0.001 | 0.051 |
-| CPU, % of the PC: video playing | 0.613 | 0.217 | 64.5 | 0.217 | 0.000 |
-| CPU, % of the PC: video paused | 0.024 | 0.001 | 96.6 | 0.001 | 0.000 |
-| CPU, % of the PC: picture wallpaper | 0.050 | 0.001 | 98.3 | 0.001 | 0.000 |
-| CPU, % of the PC: interface open | 1.656 | 1.097 | 33.7 | 0.010 | 1.088 |
-| CPU with the Windows compositor, % of the PC: web wallpaper playing | 2.187 | 2.010 | 8.1 | 0.009 | 1.212 |
-| CPU with the Windows compositor, % of the PC: video playing | 1.074 | 0.714 | 33.5 | 0.217 | 0.000 |
-| CPU with the Windows compositor, % of the PC: interface open | 2.542 | 1.749 | 31.2 | 0.010 | 1.088 |
-| Memory, MiB: idle | 26.6 | 0.6 | 97.7 | 0.6 | 0.0 |
-| Memory, MiB: web wallpaper playing | 128.5 | 65.9 | 48.7 | 2.8 | 63.1 |
-| Memory, MiB: web wallpaper paused | 148.4 | 43.5 | 70.7 | 2.6 | 40.9 |
-| Memory, MiB: video playing | 86.8 | 9.3 | 89.3 | 9.3 | 0.0 |
-| Memory, MiB: video paused | 85.4 | 1.1 | 98.7 | 1.1 | 0.0 |
-| Memory, MiB: picture wallpaper | 65.0 | 1.2 | 98.2 | 1.2 | 0.0 |
-| Memory, MiB: interface open | 210.0 | 43.1 | 79.5 | 11.2 | 32.0 |
-| Memory with what Windows may move to the disk, MiB: idle | 32.9 | 2.5 | 92.3 | 2.5 | 0.0 |
-| Memory with what Windows may move to the disk, MiB: web wallpaper playing | 189.9 | 112.3 | 40.8 | 9.1 | 103.3 |
-| Memory with what Windows may move to the disk, MiB: web wallpaper paused | 210.1 | 101.7 | 51.6 | 9.1 | 92.7 |
-| Memory with what Windows may move to the disk, MiB: video playing | 149.1 | 45.3 | 69.6 | 45.3 | 0.0 |
-| Memory with what Windows may move to the disk, MiB: video paused | 145.7 | 15.5 | 89.4 | 15.5 | 0.0 |
-| Memory with what Windows may move to the disk, MiB: picture wallpaper | 109.7 | 8.2 | 92.6 | 8.2 | 0.0 |
-| Memory with what Windows may move to the disk, MiB: interface open | 293.2 | 121.6 | 58.5 | 19.5 | 102.1 |
-| GPU, %: web wallpaper playing | 11.04 | 10.85 | 1.7 | — | — |
-| GPU, %: web wallpaper paused | 11.00 | -0.02 | — | — | — |
-| GPU, %: video playing | 31.56 | 16.63 | 47.3 | — | — |
-| GPU, %: video paused | -0.00 | -0.02 | — | — | — |
-| GPU, %: picture wallpaper | 0.08 | -0.01 | — | — | — |
-| GPU, %: interface open | 10.36 | 9.73 | 6.1 | — | — |
-| Video memory, MiB: web wallpaper playing | 49.7 | 51.3 | -3.2 | — | — |
-| Video memory, MiB: web wallpaper paused | 49.7 | 51.3 | -3.2 | — | — |
-| Video memory, MiB: video playing | 196.6 | 59.5 | 69.7 | — | — |
-| Video memory, MiB: video paused | 195.4 | 13.7 | 93.0 | — | — |
-| Video memory, MiB: picture wallpaper | 74.2 | 17.4 | 76.5 | — | — |
-| Video memory, MiB: interface open | 85.6 | 57.6 | 32.7 | — | — |
-| Thread switches per second (wake-ups): idle | 8.8 | 0.2 | 97.7 | 0.2 | 0.0 |
-| Thread switches per second (wake-ups): web wallpaper playing | 776.0 | 764.7 | 1.5 | 8.5 | 756.4 |
-| Thread switches per second (wake-ups): web wallpaper paused | 751.2 | 16.7 | 97.8 | 0.4 | 16.3 |
-| Thread switches per second (wake-ups): video playing | 616.4 | 123.7 | 79.9 | 123.7 | 0.0 |
-| Thread switches per second (wake-ups): video paused | 7.7 | 0.3 | 96.2 | 0.3 | 0.0 |
-| Thread switches per second (wake-ups): picture wallpaper | 25.6 | 0.2 | 99.3 | 0.2 | 0.0 |
-| Thread switches per second (wake-ups): interface open | 770.4 | 878.7 | -14.1 | 9.0 | 869.3 |
-| Disk and pipe traffic, KiB/s: idle | 0.0 | 0.0 | -66.7 | 0.0 | 0.0 |
-| Disk and pipe traffic, KiB/s: web wallpaper playing | 46.6 | 47.2 | -1.1 | 0.8 | 46.4 |
-| Disk and pipe traffic, KiB/s: web wallpaper paused | 46.3 | 1.3 | 97.3 | 0.0 | 1.3 |
+| CPU, % of the PC: idle | 0.104 | 0.001 | 99.1 | 0.001 | 0.000 |
+| CPU, % of the PC: web wallpaper playing | 1.311 | 1.221 | 6.9 | 0.010 | 1.207 |
+| CPU, % of the PC: web wallpaper paused | 1.253 | 0.051 | 96.0 | 0.001 | 0.050 |
+| CPU, % of the PC: video playing | 0.616 | 0.204 | 67.0 | 0.204 | 0.000 |
+| CPU, % of the PC: video paused | 0.024 | 0.001 | 96.2 | 0.001 | 0.000 |
+| CPU, % of the PC: picture wallpaper | 0.051 | 0.001 | 98.1 | 0.001 | 0.000 |
+| CPU, % of the PC: interface open | 1.616 | 1.076 | 33.4 | 0.011 | 1.064 |
+| CPU with the Windows compositor, % of the PC: web wallpaper playing | 2.120 | 2.028 | 4.3 | 0.010 | 1.207 |
+| CPU with the Windows compositor, % of the PC: video playing | 1.096 | 0.720 | 34.3 | 0.204 | 0.000 |
+| CPU with the Windows compositor, % of the PC: interface open | 2.447 | 1.729 | 29.4 | 0.011 | 1.064 |
+| Memory, MiB: idle | 26.2 | 0.5 | 98.2 | 0.5 | 0.0 |
+| Memory, MiB: web wallpaper playing | 128.5 | 68.7 | 46.6 | 2.8 | 65.9 |
+| Memory, MiB: web wallpaper paused | 147.8 | 44.6 | 69.8 | 2.6 | 42.1 |
+| Memory, MiB: video playing | 86.8 | 9.1 | 89.6 | 9.1 | 0.0 |
+| Memory, MiB: video paused | 85.2 | 1.1 | 98.7 | 1.1 | 0.0 |
+| Memory, MiB: picture wallpaper | 64.0 | 1.2 | 98.1 | 1.2 | 0.0 |
+| Memory, MiB: interface open | 210.1 | 43.3 | 79.4 | 11.2 | 32.2 |
+| Memory with what Windows may move to the disk, MiB: idle | 32.7 | 2.4 | 92.5 | 2.4 | 0.0 |
+| Memory with what Windows may move to the disk, MiB: web wallpaper playing | 190.0 | 114.8 | 39.6 | 8.9 | 105.9 |
+| Memory with what Windows may move to the disk, MiB: web wallpaper paused | 209.5 | 104.4 | 50.1 | 9.0 | 95.4 |
+| Memory with what Windows may move to the disk, MiB: video playing | 148.8 | 43.9 | 70.5 | 43.9 | 0.0 |
+| Memory with what Windows may move to the disk, MiB: video paused | 148.5 | 15.2 | 89.7 | 15.2 | 0.0 |
+| Memory with what Windows may move to the disk, MiB: picture wallpaper | 109.4 | 8.0 | 92.7 | 8.0 | 0.0 |
+| Memory with what Windows may move to the disk, MiB: interface open | 292.3 | 124.2 | 57.5 | 19.4 | 104.9 |
+| GPU, %: web wallpaper playing | 10.79 | 10.79 | 0.0 | — | — |
+| GPU, %: web wallpaper paused | 10.74 | -0.01 | — | — | — |
+| GPU, %: video playing | 31.45 | 12.80 | 59.3 | — | — |
+| GPU, %: video paused | -0.00 | -0.01 | — | — | — |
+| GPU, %: picture wallpaper | 0.07 | -0.01 | — | — | — |
+| GPU, %: interface open | 9.96 | 9.78 | 1.8 | — | — |
+| Video memory, MiB: web wallpaper playing | 49.8 | 52.1 | -4.5 | — | — |
+| Video memory, MiB: web wallpaper paused | 49.8 | 52.1 | -4.6 | — | — |
+| Video memory, MiB: video playing | 195.4 | 55.3 | 71.7 | — | — |
+| Video memory, MiB: video paused | 198.4 | 14.4 | 92.8 | — | — |
+| Video memory, MiB: picture wallpaper | 74.4 | 18.1 | 75.7 | — | — |
+| Video memory, MiB: interface open | 85.6 | 58.3 | 31.9 | — | — |
+| Thread switches per second (wake-ups): idle | 8.8 | 0.1 | 98.6 | 0.1 | 0.0 |
+| Thread switches per second (wake-ups): web wallpaper playing | 778.5 | 763.6 | 1.9 | 8.2 | 754.4 |
+| Thread switches per second (wake-ups): web wallpaper paused | 778.6 | 19.4 | 97.5 | 0.6 | 18.8 |
+| Thread switches per second (wake-ups): video playing | 607.7 | 123.8 | 79.6 | 123.8 | 0.0 |
+| Thread switches per second (wake-ups): video paused | 7.6 | 0.3 | 96.2 | 0.3 | 0.0 |
+| Thread switches per second (wake-ups): picture wallpaper | 26.2 | 0.2 | 99.3 | 0.2 | 0.0 |
+| Thread switches per second (wake-ups): interface open | 787.2 | 873.1 | -10.9 | 8.5 | 864.6 |
+| Disk and pipe traffic, KiB/s: idle | 0.0 | 0.0 | 100.0 | 0.0 | 0.0 |
+| Disk and pipe traffic, KiB/s: web wallpaper playing | 46.5 | 47.1 | -1.4 | 0.8 | 46.4 |
+| Disk and pipe traffic, KiB/s: web wallpaper paused | 46.5 | 1.3 | 97.3 | 0.0 | 1.3 |
 | Processes: idle | 1 | 1 | 0.0 | 1 | 0 |
 | Processes: web wallpaper playing | 9 | 7 | 22.2 | 2 | 5 |
 | Processes: video playing | 3 | 2 | 33.3 | 2 | 0 |
 | Processes: interface open | 10 | 8 | 20.0 | 3 | 5 |
-| Threads: idle | 26 | 8 | 69.5 | 8 | 0 |
+| Threads: idle | 26 | 7 | 72.9 | 7 | 0 |
 | Threads: web wallpaper playing | 197 | 132 | 33.0 | 19 | 113 |
-| Threads: video playing | 47 | 14 | 69.8 | 14 | 0 |
-| Threads: interface open | 220 | 148 | 32.8 | 29 | 118 |
-| Handles: idle | 606 | 199 | 67.2 | 199 | 0 |
-| Handles: web wallpaper playing | 4233 | 2729 | 35.5 | 477 | 2253 |
-| Handles: video playing | 1319 | 510 | 61.3 | 510 | 0 |
-| Handles: interface open | 5356 | 3093 | 42.3 | 778 | 2314 |
-| Start, s | 2.15 | 0.04 | 98.2 | — | — |
-| Open the interface, s | 1.53 | 0.10 | 93.2 | — | — |
-| Open the interface with a filled library, s | 2.22 | 0.21 | 90.3 | — | — |
-| Show a web wallpaper, s | 4.27 | 2.13 | 50.3 | — | — |
-| Switch to a video, s | 0.86 | 0.19 | 78.4 | — | — |
-| Import a picture, s | 0.27 | 0.03 | 88.0 | — | — |
-| Command line call, s | 0.36 | 0.02 | 93.2 | — | — |
-| Installer, MiB | 208.0 | 14.0 | 93.3 | — | — |
-| Installed files, MiB | 396.3 | 39.4 | 90.1 | 39.4 | 0.0 |
+| Threads: video playing | 47 | 14 | 69.6 | 14 | 0 |
+| Threads: interface open | 218 | 149 | 31.6 | 30 | 118 |
+| Handles: idle | 606 | 192 | 68.4 | 192 | 0 |
+| Handles: web wallpaper playing | 4236 | 2714 | 35.9 | 464 | 2250 |
+| Handles: video playing | 1317 | 496 | 62.3 | 496 | 0 |
+| Handles: interface open | 5360 | 3084 | 42.5 | 768 | 2316 |
+| Start, s | 2.13 | 0.04 | 98.2 | — | — |
+| Open the interface, s | 1.55 | 0.09 | 94.3 | — | — |
+| Open the interface with a filled library, s | 2.20 | 0.19 | 91.6 | — | — |
+| Show a web wallpaper, s | 4.01 | 2.11 | 47.2 | — | — |
+| Switch to a video, s | 0.85 | 0.18 | 78.5 | — | — |
+| Import a picture, s | 0.26 | 0.03 | 88.8 | — | — |
+| Command line call, s | 0.38 | 0.03 | 92.8 | — | — |
+| Installer, MiB | 208.0 | 14.1 | 93.2 | — | — |
+| Installed files, MiB | 396.3 | 40.5 | 89.8 | 40.5 | 0.0 |
 | App data after the first start, MiB | 43.3 | 2.7 | 93.8 | — | — |
 
 GPU and video memory are measured from outside for the whole Sandbox, because it cannot see them itself.
@@ -98,11 +98,11 @@ state, which leaves the bursts out for both apps. Differences inside the ranges 
 
 | State | Original | Rewrite |
 |---|---:|---:|
-| Empty desktop | 25 (25–27) | 26 (24–26) |
-| Idle | 25 (24–27) | 28 (27–36) |
-| Web wallpaper playing | 43 (43–44) | 44 (42–45) |
-| Web wallpaper paused | 46 (41–50) | 25 (25–26) |
-| Video playing | 45 (45–46) | 43 (43–44) |
-| Video paused | 26 (26–27) | 24 (24–24) |
-| Picture wallpaper | 26 (25–26) | 24 (23–25) |
-| Interface open | 37 (36–38) | 39 (37–39) |
+| Empty desktop | 25 (24–26) | 24 (22–26) |
+| Idle | 26 (25–29) | 26 (25–26) |
+| Web wallpaper playing | 41 (39–47) | 41 (38–42) |
+| Web wallpaper paused | 43 (42–46) | 24 (24–27) |
+| Video playing | 44 (43–47) | 43 (42–43) |
+| Video paused | 25 (25–37) | 23 (23–25) |
+| Picture wallpaper | 25 (24–26) | 24 (23–24) |
+| Interface open | 38 (36–38) | 37 (36–45) |

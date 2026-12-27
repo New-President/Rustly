@@ -83,23 +83,28 @@ impl Input {
             })
             .or_else(|| wallpapers.displays.iter().find(|d| d.is_primary))
             .ok_or_else(|| anyhow::anyhow!("input has no display"))?;
-        let Some(bounds) = lively_desktop::display::virtual_bounds(&wallpapers.displays) else {
-            return Ok(());
-        };
-        let surfaces = wallpapers.surfaces();
         let desktop = !foreground.is_invalid() && self.desktop_windows.contains(&foreground);
-        self.forwarder.event(
-            event,
-            &InputContext {
-                mode: settings.input_forward,
-                desktop,
-                movement_always: settings.mouse_input_mov_always,
-                arrangement: settings.wallpaper_arrangement,
-                source_display: display,
-                virtual_bounds: bounds,
-                surfaces: &surfaces,
-            },
-        )?;
+        let routed = wallpapers.with_input_snapshot(|bounds, surfaces| {
+            let Some(bounds) = bounds else {
+                return Ok(false);
+            };
+            self.forwarder.event(
+                event,
+                &InputContext {
+                    mode: settings.input_forward,
+                    desktop,
+                    movement_always: settings.mouse_input_mov_always,
+                    arrangement: settings.wallpaper_arrangement,
+                    source_display: display,
+                    virtual_bounds: bounds,
+                    surfaces,
+                },
+            )?;
+            Ok::<bool, anyhow::Error>(true)
+        })?;
+        if !routed {
+            return Ok(());
+        }
         if !self.pending {
             // SAFETY: posts a pointer-free notification to this owned message window.
             unsafe {
@@ -111,7 +116,7 @@ impl Input {
     }
     pub fn flush(&mut self, wallpapers: &crate::wallpapers::Wallpapers) -> anyhow::Result<()> {
         self.pending = false;
-        self.forwarder.frame(&wallpapers.surfaces())?;
+        wallpapers.with_input_snapshot(|_, surfaces| self.forwarder.frame(surfaces))?;
         Ok(())
     }
 }

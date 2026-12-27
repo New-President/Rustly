@@ -368,6 +368,54 @@ impl Drop for Worker {
     }
 }
 
+enum IoJob {
+    Thumbnails {
+        paths: Vec<(String, String)>,
+        callback: Callback,
+    },
+    Animation {
+        id: String,
+        path: String,
+        callback: Callback,
+    },
+    FolderSize {
+        folder: String,
+        callback: Callback,
+    },
+}
+
+fn spawn_io_worker(
+    cache: std::sync::Arc<std::sync::Mutex<thumbnails::ThumbnailCache>>,
+) -> (mpsc::Sender<IoJob>, Option<std::thread::JoinHandle<()>>) {
+    let (tx, rx) = mpsc::channel::<IoJob>();
+    let handle = std::thread::Builder::new()
+        .name("lively-ui-io".into())
+        .spawn(move || {
+            for job in rx {
+                match job {
+                    IoJob::Thumbnails { paths, callback } => {
+                        let result = match cache.lock() {
+                            Ok(mut guard) => Ok(load_thumbnails(&mut guard, paths)),
+                            Err(poisoned) => Ok(load_thumbnails(&mut poisoned.into_inner(), paths)),
+                        };
+                        callback(result);
+                    }
+                    IoJob::Animation { id, path, callback } => {
+                        let result = thumbnails::animation(Path::new(&path))
+                            .map(|frames| Reply::Animation { id, frames });
+                        callback(result);
+                    }
+                    IoJob::FolderSize { folder, callback } => {
+                        let bytes = crate::library::folder_size(Path::new(&folder));
+                        callback(Ok(Reply::FolderSize { bytes, folder }));
+                    }
+                }
+            }
+        })
+        .ok();
+    (tx, handle)
+}
+
 fn run(
     pipe: &str,
     options: WorkerOptions,
@@ -386,12 +434,17 @@ fn run(
     let mut creation: Option<CreationOperation> = None;
     let mut pending: std::collections::VecDeque<(Command, Callback)> = Default::default();
     let mut session = Session::new(options);
-    let mut cache = thumbnails::ThumbnailCache::default();
+    let disk_cache = std::env::temp_dir().join("lively-rs-thumbs");
+    let cache = std::sync::Arc::new(std::sync::Mutex::new(
+        thumbnails::ThumbnailCache::default().with_disk_cache(disk_cache),
+    ));
+    let (io_tx, io_thread) = spawn_io_worker(cache.clone());
+    let mut channel: Option<tonic::transport::Channel> = None;
     let mut ahead = Ahead::default();
     let mut read_ahead = session.options.read_ahead;
     loop {
         let next = match receiver.try_recv() {
-            Err(mpsc::TryRecvError::Empty) if ahead.step(&session, &mut cache) => continue,
+            Err(mpsc::TryRecvError::Empty) if ahead.step(&session, &cache) => continue,
             Err(mpsc::TryRecvError::Empty) => receiver.recv().ok(),
             next => next.ok(),
         };
@@ -434,66 +487,118 @@ fn run(
             }
             continue;
         }
-        let result = match command {
-            Command::ShutdownWorker => break,
-            // File work needs no core and must not count against its timeout.
-            Command::ImportPackage { path, library_root } => session
-                .paths()
-                .map_err(|status| UiError(status_text(&status)))
-                .and_then(|paths| {
-                    crate::imports::import_package(
-                        Path::new(&path),
-                        Path::new(&library_root),
-                        &paths,
-                        &session.culture(),
-                    )
-                })
-                .map(Reply::Created),
-            Command::ScreensaverTab(request) => session
-                .paths()
-                .map_err(|status| UiError(status_text(&status)))
-                .and_then(|paths| crate::screensaver::apply(&paths, &request))
-                .map(|view| Reply::ScreensaverTab(Box::new(screensaver_tab(&mut cache, view)))),
-            Command::Thumbnails(paths) => Ok(load_thumbnails(&mut cache, paths)),
-            Command::Library { ref root } if ahead.has(root, &session.culture()) => {
-                Ok(ahead.library())
+        // Offload heavy disk/image/GIF work so UI gRPC commands stay responsive.
+        match command {
+            Command::Thumbnails(paths) if io_thread.is_some() => {
+                let _ = io_tx.send(IoJob::Thumbnails { paths, callback });
+                continue;
             }
-            Command::Animation { id, path } => thumbnails::animation(Path::new(&path))
-                .map(|frames| Reply::Animation { id, frames }),
-            Command::RunningApps => crate::apps::running().map(Reply::Apps),
-            Command::AppFromPath(path) => {
-                crate::apps::from_path(&path).map(|app| Reply::App(Box::new(app)))
+            Command::Animation { id, path } if io_thread.is_some() => {
+                let _ = io_tx.send(IoJob::Animation { id, path, callback });
+                continue;
             }
-            Command::FolderSize { folder } => Ok(Reply::FolderSize {
-                bytes: crate::library::folder_size(Path::new(&folder)),
-                folder,
-            }),
-            command @ (Command::MusicRules
-            | Command::AddMusicRule(_)
-            | Command::RemoveMusicRule { .. }) => session.music_rules(command),
-            command => {
-                let limit = command.timeout();
-                runtime.block_on(async {
-                    let channel = ipc::connect(pipe, Duration::from_secs(3))
-                        .await
-                        .map_err(|e| UiError(e.to_string()))?;
-                    let call = session.handle(Clients::new(channel), command);
-                    match tokio::time::timeout(limit, call).await {
-                        Ok(result) => result.map_err(|status| UiError(status_text(&status))),
-                        Err(_) => Err(UiError(
-                            "Core request timed out; the action may have completed. \
-                             Refresh before retrying."
-                                .into(),
-                        )),
+            Command::FolderSize { folder } if io_thread.is_some() => {
+                let _ = io_tx.send(IoJob::FolderSize { folder, callback });
+                continue;
+            }
+            other => {
+                let result = match other {
+                    Command::ShutdownWorker => break,
+                    // File work needs no core and must not count against its timeout.
+                    Command::ImportPackage { path, library_root } => session
+                        .paths()
+                        .map_err(|status| UiError(status_text(&status)))
+                        .and_then(|paths| {
+                            crate::imports::import_package(
+                                Path::new(&path),
+                                Path::new(&library_root),
+                                &paths,
+                                &session.culture(),
+                            )
+                        })
+                        .map(Reply::Created),
+                    Command::ScreensaverTab(request) => session
+                        .paths()
+                        .map_err(|status| UiError(status_text(&status)))
+                        .and_then(|paths| crate::screensaver::apply(&paths, &request))
+                        .map(|view| {
+                            let mut guard = cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            Reply::ScreensaverTab(Box::new(screensaver_tab(&mut guard, view)))
+                        }),
+                    Command::Thumbnails(paths) => {
+                        let mut guard = cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        Ok(load_thumbnails(&mut guard, paths))
                     }
-                })
+                    Command::Library { ref root } if ahead.has(root, &session.culture()) => {
+                        Ok(ahead.library())
+                    }
+                    Command::Animation { id, path } => thumbnails::animation(Path::new(&path))
+                        .map(|frames| Reply::Animation { id, frames }),
+                    Command::RunningApps => crate::apps::running().map(Reply::Apps),
+                    Command::AppFromPath(path) => {
+                        crate::apps::from_path(&path).map(|app| Reply::App(Box::new(app)))
+                    }
+                    Command::FolderSize { folder } => Ok(Reply::FolderSize {
+                        bytes: crate::library::folder_size(Path::new(&folder)),
+                        folder,
+                    }),
+                    command @ (Command::MusicRules
+                    | Command::AddMusicRule(_)
+                    | Command::RemoveMusicRule { .. }) => session.music_rules(command),
+                    command => {
+                        let limit = command.timeout();
+                        runtime.block_on(async {
+                            let active = match channel.clone() {
+                                Some(existing) => existing,
+                                None => {
+                                    let fresh = ipc::connect(pipe, Duration::from_secs(3))
+                                        .await
+                                        .map_err(|e| UiError(e.to_string()))?;
+                                    channel = Some(fresh.clone());
+                                    fresh
+                                }
+                            };
+                            let call = session.handle(Clients::new(active), command);
+                            match tokio::time::timeout(limit, call).await {
+                                Ok(Ok(reply)) => Ok(reply),
+                                Ok(Err(status)) => {
+                                    if matches!(
+                                        status.code(),
+                                        tonic::Code::Unavailable
+                                            | tonic::Code::Unknown
+                                            | tonic::Code::Cancelled
+                                    ) {
+                                        channel = None;
+                                    }
+                                    Err(UiError(status_text(&status)))
+                                }
+                                Err(_) => {
+                                    channel = None;
+                                    Err(UiError(
+                                        "Core request timed out; the action may have completed. \
+                                         Refresh before retrying."
+                                            .into(),
+                                    ))
+                                }
+                            }
+                        })
+                    }
+                };
+                if read_ahead && let Ok(Reply::SettingsUi(bundle)) = &result {
+                    read_ahead = false;
+                    ahead.folder = crate::library::root(&bundle.settings);
+                }
+                callback(result);
             }
-        };
-        if read_ahead && let Ok(Reply::SettingsUi(bundle)) = &result {
-            read_ahead = false;
-            ahead.folder = crate::library::root(&bundle.settings);
         }
-        callback(result);
+    }
+    drop(io_tx);
+    if let Some(handle) = io_thread {
+        let _ = handle.join();
     }
 }
 
@@ -523,7 +628,11 @@ impl Ahead {
     const FRESH: Duration = Duration::from_secs(2);
 
     /// Do one step. False: nothing is left to do.
-    fn step(&mut self, session: &Session, cache: &mut thumbnails::ThumbnailCache) -> bool {
+    fn step(
+        &mut self,
+        session: &Session,
+        cache: &std::sync::Mutex<thumbnails::ThumbnailCache>,
+    ) -> bool {
         if let Some(folder) = self.folder.take() {
             let culture = session.culture();
             // The window asks again after a failure and shows it.
@@ -549,12 +658,15 @@ impl Ahead {
             }
             return true;
         }
-        match self.pictures.pop() {
-            Some(picture) => {
-                let _ = cache.load(Path::new(&picture));
-                true
-            }
-            None => false,
+        if let Some(picture) = self.pictures.last() {
+            let Ok(mut guard) = cache.try_lock() else {
+                return false;
+            };
+            let _ = guard.load(Path::new(picture));
+            self.pictures.pop();
+            true
+        } else {
+            false
         }
     }
 
@@ -1806,15 +1918,18 @@ mod tests {
             ..Default::default()
         });
         let culture = session.culture();
-        let read = |ahead: &mut Ahead, cache: &mut thumbnails::ThumbnailCache| {
+        let read = |ahead: &mut Ahead, cache: &std::sync::Mutex<thumbnails::ThumbnailCache>| {
             ahead.folder = Some(folder.clone());
             while ahead.step(&session, cache) {}
         };
-        let mut cache = thumbnails::ThumbnailCache::default();
+        let cache = std::sync::Mutex::new(thumbnails::ThumbnailCache::default());
         let mut ahead = Ahead::default();
 
-        read(&mut ahead, &mut cache);
-        assert!(cache.bytes_used() > 0, "the picture is decoded");
+        read(&mut ahead, &cache);
+        assert!(
+            cache.lock().unwrap().bytes_used() > 0,
+            "the picture is decoded"
+        );
         assert!(ahead.has(&folder, &culture));
         let Reply::Library { entries, warnings } = ahead.library() else {
             panic!("no library");
@@ -1822,11 +1937,11 @@ mod tests {
         assert_eq!((entries[0].title.as_str(), warnings.len()), ("One", 0));
         assert!(!ahead.has(&folder, &culture), "the next one is read again");
 
-        read(&mut ahead, &mut cache);
+        read(&mut ahead, &cache);
         assert!(!ahead.has("another folder", &culture));
-        read(&mut ahead, &mut cache);
+        read(&mut ahead, &cache);
         assert!(!ahead.has(&folder, "another language"));
-        read(&mut ahead, &mut cache);
+        read(&mut ahead, &cache);
         ahead.read.as_mut().unwrap().at -= Ahead::FRESH;
         assert!(!ahead.has(&folder, &culture), "too old");
     }

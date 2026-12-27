@@ -179,6 +179,25 @@ pub struct Subject<'a> {
     pub folder: Option<&'a str>,
     pub category: i32,
 }
+#[derive(PartialEq, Eq)]
+struct RunningSurfaceKey {
+    id: WallpaperId,
+    window: isize,
+    input: Option<isize>,
+    pid: Option<u32>,
+    h_monitor: i64,
+    bounds: Rectangle,
+}
+
+#[derive(Default)]
+struct SurfaceCache {
+    display_keys: Vec<(i64, Rectangle, bool)>,
+    running_keys: Vec<RunningSurfaceKey>,
+    virtual_bounds: Option<Rectangle>,
+    surfaces: Vec<WallpaperSurface>,
+    valid: bool,
+}
+
 pub struct Wallpapers {
     pub running: BTreeMap<String, Running>,
     pub displays: Vec<DisplayMonitor>,
@@ -209,6 +228,7 @@ pub struct Wallpapers {
     /// message from a wallpaper this engine does not run is logged only by the engine whose
     /// range holds its id.
     ids: std::ops::Range<u64>,
+    surface_cache: std::cell::RefCell<SurfaceCache>,
 }
 impl Wallpapers {
     pub fn new(
@@ -235,6 +255,7 @@ impl Wallpapers {
             allow_persistent_web_profile: false,
             primary: true,
             ids: 0..crate::screensaver::FIRST_ID,
+            surface_cache: std::cell::RefCell::new(SurfaceCache::default()),
         }
     }
     /// Take the temporary web-profile folder created for this engine so shutdown can remove it
@@ -1255,6 +1276,88 @@ impl Wallpapers {
                 && matches!(r.backend, Backend::Web | Backend::Application)
                 && lively_common::factories::is_device_input_allowed(r.category())
         })
+    }
+
+    /// Zero-allocation cached access to active surfaces and virtual desktop bounds for high-rate
+    /// raw input routing. Automatically refreshes whenever displays or active wallpapers change,
+    /// or while a web/app wallpaper is still discovering its child input HWND.
+    pub fn with_input_snapshot<R>(
+        &self,
+        f: impl FnOnce(Option<Rectangle>, &[WallpaperSurface]) -> R,
+    ) -> R {
+        let mut cache = self.surface_cache.borrow_mut();
+        let displays_match =
+            cache.valid
+                && cache.display_keys.len() == self.displays.len()
+                && cache.display_keys.iter().zip(&self.displays).all(
+                    |((hm, bounds, primary), d)| {
+                        *hm == d.h_monitor.value && *bounds == d.bounds && *primary == d.is_primary
+                    },
+                );
+        let mut running_match = displays_match;
+        let mut active_count = 0usize;
+        if running_match {
+            for r in self.running.values() {
+                if !r.ready || r.paused {
+                    continue;
+                }
+                let Some(window) = r.window else {
+                    continue;
+                };
+                let target = r.input.get();
+                if matches!(r.backend, Backend::Web | Backend::Application)
+                    && target.window.is_none()
+                    && target.misses < INPUT_LOOKUPS
+                {
+                    running_match = false;
+                    break;
+                }
+                let key = RunningSurfaceKey {
+                    id: r.id,
+                    window: window.0 as isize,
+                    input: target.window.map(|h| h.0 as isize),
+                    pid: r.pid,
+                    h_monitor: r.display.h_monitor.value,
+                    bounds: r.display.bounds,
+                };
+                if cache.running_keys.get(active_count) != Some(&key) {
+                    running_match = false;
+                    break;
+                }
+                active_count += 1;
+            }
+            if active_count != cache.running_keys.len() {
+                running_match = false;
+            }
+        }
+        if !running_match {
+            cache.display_keys.clear();
+            cache.display_keys.extend(
+                self.displays
+                    .iter()
+                    .map(|d| (d.h_monitor.value, d.bounds, d.is_primary)),
+            );
+            cache.virtual_bounds = lively_desktop::display::virtual_bounds(&self.displays);
+            cache.surfaces = self.surfaces();
+            cache.running_keys.clear();
+            cache.running_keys.extend(
+                self.running
+                    .values()
+                    .filter(|r| r.ready && !r.paused)
+                    .filter_map(|r| {
+                        r.window.map(|window| RunningSurfaceKey {
+                            id: r.id,
+                            window: window.0 as isize,
+                            input: r.input.get().window.map(|h| h.0 as isize),
+                            pid: r.pid,
+                            h_monitor: r.display.h_monitor.value,
+                            bounds: r.display.bounds,
+                        })
+                    }),
+            );
+            cache.valid = true;
+        }
+        f(cache.virtual_bounds, &cache.surfaces)
     }
 
     pub fn surfaces(&self) -> Vec<WallpaperSurface> {

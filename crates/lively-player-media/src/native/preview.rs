@@ -8,8 +8,8 @@ use super::scale::{Line, Plan};
 use super::view::Placed;
 use crate::picture::Bitmap;
 
-/// More threads would mostly wait for the memory.
-const THREADS: usize = 8;
+/// Two threads finish a single preview frame fast without spawning 8 thread stacks/heaps.
+const THREADS: usize = 2;
 
 /// A decoded picture in memory.
 #[derive(Clone, Copy)]
@@ -60,12 +60,6 @@ impl Taps {
             all.extend(taps);
         }
         Self { count, all }
-    }
-
-    fn of(line: &Line, pixels: i32) -> Self {
-        Self::new(line.start..line.end, pixels, |point| {
-            line.rows.iter().map(move |row| row[point])
-        })
     }
 
     /// One reading for each point, `shift` pixels further.
@@ -144,7 +138,7 @@ pub fn calculate(
     if !plain || !fits || detail.deband || detail.sharpen != 0.0 || placed.turns % 2 == 1 {
         return None;
     }
-    let (plan, fine) = Plan::with_colours(placed, stream.size, window);
+    let plan = Plan::direct(placed, stream.size, window);
     if plan.across.start >= plan.across.end || plan.down.start >= plan.down.end {
         return None;
     }
@@ -152,23 +146,16 @@ pub fn calculate(
         memory,
         stride,
         width: width as usize,
-        across: Taps::of(&plan.across, width),
-        down: Taps::of(&plan.down, height),
-    };
-    let (across, down) = match &fine {
-        Some(fine) => (Taps::of(&fine.across, half.0), Taps::of(&fine.down, half.1)),
-        None => (
-            // They lie on the left of the two pixels they belong to.
-            Taps::single(&plan.across, half.0, 0.25),
-            Taps::single(&plan.down, half.1, 0.0),
-        ),
+        across: Taps::single(&plan.across, width, 0.0),
+        down: Taps::single(&plan.down, height, 0.0),
     };
     let chroma = Plane::<2> {
         memory: &memory[stride * rows..],
         stride,
         width: half.0 as usize,
-        across,
-        down,
+        // They lie on the left of the two pixels they belong to.
+        across: Taps::single(&plan.across, half.0, 0.25),
+        down: Taps::single(&plan.down, half.1, 0.0),
     };
     let matrix = colours(stream, colour).map(|row| {
         let [y, b, r, one] = row.map(|value| value as f32);

@@ -265,11 +265,10 @@ def validate_sandbox(report, directory, *, app=None, index=None, seconds=None, r
         require(matched >= PICTURE_MIN_MATCHES,
                 f"picture screenshot does not show expected wallpaper ({matched}/70 matched)")
         pic_proof = proof.get("picture")
-        if pic_proof is not None:
-            require(isinstance(pic_proof, dict)
-                    and pic_proof.get("beforeMatches", 0) >= PICTURE_MIN_MATCHES
-                    and pic_proof.get("afterMatches", 0) >= PICTURE_MIN_MATCHES,
-                    "picture wallpaper was not visibly applied before and after measurement")
+        require(isinstance(pic_proof, dict)
+                and pic_proof.get("beforeMatches", 0) >= PICTURE_MIN_MATCHES
+                and pic_proof.get("afterMatches", 0) >= PICTURE_MIN_MATCHES,
+                "picture wallpaper was not visibly applied before and after measurement")
 
     required_states = set(SANDBOX_STATES) - SANDBOX_OPTIONAL_STATES
     actual_states = set(report["states"])

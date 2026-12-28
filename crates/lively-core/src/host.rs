@@ -36,7 +36,7 @@ type ChannelSwitchOutcome =
 
 struct ChannelSwitchTask {
     channel: crate::updater::Channel,
-    reply: std::sync::Arc<std::sync::Mutex<Option<Reply>>>,
+    replies: std::sync::Arc<std::sync::Mutex<Vec<Reply>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     receiver: mpsc::Receiver<ChannelSwitchOutcome>,
 }
@@ -78,27 +78,60 @@ impl PendingChannelSwitch {
         if call.reply.is_closed() {
             return;
         }
+        // Coalesce duplicate in-flight requests for the same target channel so only one download
+        // and installer launch occurs; cancel any superseded task targeting a different channel.
+        let mut coalesced = false;
+        let mut call_reply = Some(call.reply);
+        for task in &self.tasks {
+            let mut replies = task.replies.lock().unwrap_or_else(|e| e.into_inner());
+            replies.retain(|r| !r.is_closed());
+            if !replies.is_empty() && task.channel == channel {
+                if let Some(r) = call_reply.take() {
+                    replies.push(r);
+                }
+                coalesced = true;
+                break;
+            }
+        }
+        if coalesced {
+            return;
+        }
+        for task in std::mem::take(&mut self.tasks) {
+            task.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            let mut replies = task.replies.lock().unwrap_or_else(|e| e.into_inner());
+            for r in replies.drain(..) {
+                let _ = r.send(Err(Status::cancelled(
+                    "superseded by a newer release channel switch",
+                )));
+            }
+            if let Ok(Ok(Some((_, Some(path))))) = task.receiver.try_recv() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         let updater = state.updater.clone();
         let directory = state.paths.temp_dir.join("updates");
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_flag = cancelled.clone();
-        let reply = std::sync::Arc::new(std::sync::Mutex::new(Some(call.reply)));
-        let worker_reply = reply.clone();
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(
+            call_reply.into_iter().collect::<Vec<_>>(),
+        ));
+        let worker_replies = replies.clone();
         let (tx, rx) = mpsc::channel();
         self.tasks.push(ChannelSwitchTask {
             channel,
-            reply,
+            replies,
             cancelled,
             receiver: rx,
         });
         std::thread::spawn(move || {
             let is_cancelled = || {
                 cancel_flag.load(std::sync::atomic::Ordering::Acquire)
-                    || worker_reply
+                    || worker_replies
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .is_none_or(|r| r.is_closed())
+                        .iter()
+                        .all(|r| r.is_closed())
             };
             let outcome = (|| -> ChannelSwitchOutcome {
                 let Some(mut other) = updater
@@ -127,9 +160,15 @@ impl PendingChannelSwitch {
                     other.status = 0;
                     return Ok(Some((other, None)));
                 }
-                let path = other
-                    .download_and_verify(&transport, &directory)
-                    .map_err(|e| e.to_string())?;
+                let path = match other.download_and_verify_cancellable(
+                    &transport,
+                    &directory,
+                    &cancel_flag,
+                ) {
+                    Ok(path) => path,
+                    Err(_) if is_cancelled() => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                };
                 if is_cancelled() {
                     let _ = std::fs::remove_file(&path);
                     return Ok(None);
@@ -152,13 +191,13 @@ impl PendingChannelSwitch {
         let mut updated = false;
         let mut remaining = Vec::with_capacity(self.tasks.len());
         for task in std::mem::take(&mut self.tasks) {
-            let reply_closed = task
-                .reply
+            let all_closed = task
+                .replies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_none_or(|r| r.is_closed());
-            if reply_closed {
+                .iter()
+                .all(|r| r.is_closed());
+            if all_closed {
                 // Signal cancellation to the worker; if it already returned a file, clean it up.
                 task.cancelled
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -168,8 +207,9 @@ impl PendingChannelSwitch {
                 continue;
             }
             let finish = |res: Result<Vec<u8>, Status>| {
-                if let Some(reply) = task.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = reply.send(res);
+                let mut replies = task.replies.lock().unwrap_or_else(|e| e.into_inner());
+                for reply in replies.drain(..) {
+                    let _ = reply.send(res.clone());
                 }
             };
             match task.receiver.try_recv() {
@@ -178,16 +218,19 @@ impl PendingChannelSwitch {
                 }
                 Ok(Ok(Some((other, path)))) => {
                     let closed_now = task
-                        .reply
+                        .replies
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .is_none_or(|r| r.is_closed());
-                    if closed_now {
+                        .iter()
+                        .all(|r| r.is_closed());
+                    if closed_now || *quit {
                         task.cancelled
                             .store(true, std::sync::atomic::Ordering::Release);
                         if let Some(path) = path {
                             let _ = std::fs::remove_file(&path);
+                        }
+                        if *quit && !closed_now {
+                            finish(Ok(vec![]));
                         }
                         continue;
                     }
@@ -4590,7 +4633,7 @@ mod tests {
         let expected_path = state
             .paths
             .temp_dir
-            .join("update")
+            .join("updates")
             .join("lively_setup_x64_full.exe");
         assert!(
             !expected_path.exists(),
@@ -4721,6 +4764,121 @@ mod tests {
         assert!(state.settings.is_beta_opt_in);
         assert_eq!(state.updater.channel, crate::updater::Channel::Beta);
         assert!(rx.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn channel_switch_coalesces_duplicate_requests_and_launches_once() {
+        use sha2::{Digest, Sha256};
+
+        let payload = b"fake-coalesced-installer-binary";
+        let digest = format!("sha256:{:x}", Sha256::digest(payload));
+
+        struct GatedTransport {
+            digest: String,
+            payload: Vec<u8>,
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl crate::updater::Transport for GatedTransport {
+            fn releases(
+                &self,
+                _repo: &str,
+            ) -> anyhow::Result<Vec<lively_common::network::Release>> {
+                Ok(serde_json::from_value(serde_json::json!([{
+                    "tag_name": "v9.9.1.0",
+                    "prerelease": true,
+                    "assets": [{
+                        "name": "lively_setup_x64_full.exe",
+                        "browser_download_url": "https://example.invalid/rustly_setup.exe",
+                        "digest": self.digest
+                    }]
+                }]))?)
+            }
+            fn download(&self, _url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+                let _ = self.started.send(());
+                let _ = self.release.recv_timeout(std::time::Duration::from_secs(2));
+                std::fs::write(dest, &self.payload)?;
+                Ok(())
+            }
+        }
+
+        struct RecordingInstaller(std::sync::Mutex<Vec<PathBuf>>);
+        impl crate::updater::Installer for RecordingInstaller {
+            fn launch(&self, path: &std::path::Path) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push(path.to_path_buf());
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut state = State::open(root.path(), true).unwrap();
+        state.updater = crate::updater::Updater::new(crate::updater::Repositories {
+            stable: Some("fork/rustly".into()),
+            beta: Some("fork/rustly-beta".into()),
+        });
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let (reply1, mut rx1) = tokio::sync::oneshot::channel();
+        let (reply2, mut rx2) = tokio::sync::oneshot::channel();
+        let call1 = Call {
+            method: "update.switch_release_channel",
+            payload: lively_ipc::update::SwitchReleaseChannelRequest { channel: 1 }.encode_to_vec(),
+            reply: reply1,
+            events: None,
+        };
+        let call2 = Call {
+            method: "update.switch_release_channel",
+            payload: lively_ipc::update::SwitchReleaseChannelRequest { channel: 1 }.encode_to_vec(),
+            reply: reply2,
+            events: None,
+        };
+        let mut pending = PendingChannelSwitch::default();
+        pending.start(
+            &state,
+            call1,
+            false,
+            GatedTransport {
+                digest: digest.clone(),
+                payload: payload.to_vec(),
+                started: started_tx,
+                release: release_rx,
+            },
+            move || {
+                let _ = wake_tx.send(());
+            },
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("first worker started download");
+
+        // Second identical switch request while first is in flight must coalesce, not spawn a second download.
+        let (unused_started, _) = mpsc::channel();
+        let (_, unused_release) = mpsc::channel();
+        pending.start(
+            &state,
+            call2,
+            false,
+            GatedTransport {
+                digest,
+                payload: payload.to_vec(),
+                started: unused_started,
+                release: unused_release,
+            },
+            || {},
+        );
+        assert_eq!(pending.tasks.len(), 1);
+        release_tx.send(()).unwrap();
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker finished");
+        let installer = RecordingInstaller(std::sync::Mutex::new(Vec::new()));
+        let mut quit = false;
+        assert!(pending.poll(&mut state, &installer, &mut quit));
+        assert!(quit);
+        assert_eq!(installer.0.lock().unwrap().len(), 1);
+        assert!(rx1.try_recv().unwrap().is_ok());
+        assert!(rx2.try_recv().unwrap().is_ok());
     }
 
     #[test]

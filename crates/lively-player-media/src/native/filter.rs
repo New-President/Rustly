@@ -516,16 +516,19 @@ impl Filter {
             return Ok(());
         }
         let (placed, size, window) = &place;
-        let format = if stored == Format::Bgra {
-            DXGI_FORMAT_R16G16B16A16_FLOAT
+        // The steps make values between those of the file.
+        let (plan, colours, format) = if stored == Format::Bgra {
+            let plan = Plan::new(placed, *size, *window);
+            (plan, None, DXGI_FORMAT_R16G16B16A16_FLOAT)
         } else {
-            DXGI_FORMAT_R16_FLOAT
+            let (plan, colours) = Plan::with_colours(placed, *size, *window);
+            (plan, colours, DXGI_FORMAT_R16_FLOAT)
         };
-        let plan = Plan::direct(placed, *size, *window);
+        let colours = colours.map(|plan| self.steps(plan, DXGI_FORMAT_R16G16_FLOAT));
         self.way = Some(Way {
             place,
             picture: self.steps(plan, format)?,
-            colours: None,
+            colours: colours.transpose()?,
         });
         Ok(())
     }

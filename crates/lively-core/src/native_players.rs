@@ -173,8 +173,16 @@ fn refuse(emit: &Emit, id: &str, input: &Input, reason: &str) {
     }
 }
 
+fn is_full_close_cmd(cmd: &lively_models::LivelyCloseCmd) -> bool {
+    !cmd.extra.contains_key("Output")
+}
+
 fn is_close(input: &Input) -> bool {
-    matches!(input, Input::Message(message) if matches!(**message, IpcMessage::LivelyCloseCmd(_)))
+    matches!(
+        input,
+        Input::Message(message)
+            if matches!(message.as_ref(), IpcMessage::LivelyCloseCmd(cmd) if is_full_close_cmd(cmd))
+    )
 }
 
 /// Whether a close is already waiting. The player then ended while being closed.
@@ -622,7 +630,17 @@ async fn process(
                     None => None,
                 };
                 let command = match command {
-                    None | Some(IpcMessage::LivelyCloseCmd(_)) => {
+                    None => {
+                        let close = close_process(&mut child, input.take(), &mut output, options);
+                        break tokio::select! {
+                            result = close => result?,
+                            () = async {
+                                session.ended().await;
+                                tokio::time::sleep(session_end::CLOSE_GRACE).await;
+                            } => End::Closed,
+                        };
+                    }
+                    Some(IpcMessage::LivelyCloseCmd(ref cmd)) if is_full_close_cmd(cmd) => {
                         let close = close_process(&mut child, input.take(), &mut output, options);
                         break tokio::select! {
                             result = close => result?,
@@ -1144,5 +1162,21 @@ mod tests {
             |v| mixer_calls.push(v)
         ));
         assert_eq!(mixer_calls, [42.0]);
+    }
+
+    #[test]
+    fn partial_close_with_output_is_not_treated_as_full_process_close() {
+        let mut partial = lively_models::LivelyCloseCmd::default();
+        partial.extra.insert("Output".into(), serde_json::json!(1));
+        assert!(!is_full_close_cmd(&partial));
+        assert!(!is_close(&Input::Message(Box::new(
+            IpcMessage::LivelyCloseCmd(partial),
+        ))));
+
+        let full = lively_models::LivelyCloseCmd::default();
+        assert!(is_full_close_cmd(&full));
+        assert!(is_close(&Input::Message(Box::new(
+            IpcMessage::LivelyCloseCmd(full),
+        ))));
     }
 }

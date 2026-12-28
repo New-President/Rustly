@@ -67,6 +67,17 @@ impl Repositories {
 pub trait Transport {
     fn releases(&self, repository: &str) -> anyhow::Result<Vec<Release>>;
     fn download(&self, url: &str, destination: &Path) -> anyhow::Result<()>;
+    fn download_cancellable(
+        &self,
+        url: &str,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("download cancelled");
+        }
+        self.download(url, destination)
+    }
 }
 impl Transport for HttpDownloadService {
     fn releases(&self, repository: &str) -> anyhow::Result<Vec<Release>> {
@@ -75,7 +86,15 @@ impl Transport for HttpDownloadService {
         Ok(self.get_json(&url)?)
     }
     fn download(&self, url: &str, destination: &Path) -> anyhow::Result<()> {
-        Ok(self.download_file(url, destination, &AtomicBool::new(false), |_, _| {})?)
+        self.download_cancellable(url, destination, &AtomicBool::new(false))
+    }
+    fn download_cancellable(
+        &self,
+        url: &str,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        Ok(self.download_file(url, destination, cancel, |_, _| {})?)
     }
 }
 pub trait Installer {
@@ -318,6 +337,15 @@ impl Updater {
         transport: &impl Transport,
         directory: &Path,
     ) -> anyhow::Result<PathBuf> {
+        self.download_and_verify_cancellable(transport, directory, &AtomicBool::new(false))
+    }
+
+    pub fn download_and_verify_cancellable(
+        &self,
+        transport: &impl Transport,
+        directory: &Path,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<PathBuf> {
         self.repositories.get(self.channel)?;
         let candidate = self
             .candidate
@@ -325,7 +353,16 @@ impl Updater {
             .ok_or_else(|| anyhow::anyhow!("no checked update is available"))?;
         std::fs::create_dir_all(directory)?;
         let path = directory.join(&candidate.asset.name);
-        transport.download(&candidate.asset.browser_download_url, &path)?;
+        if let Err(err) =
+            transport.download_cancellable(&candidate.asset.browser_download_url, &path, cancel)
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("download cancelled");
+        }
         let mut file = std::fs::File::open(&path)?;
         let mut hash = Sha256::new();
         std::io::copy(&mut file, &mut hash)?;

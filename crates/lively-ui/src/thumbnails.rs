@@ -132,6 +132,44 @@ fn read_disk_thumbnail(dir: &Path, key: u64) -> Option<Thumbnail> {
     }
 }
 
+const DISK_MAX_FILES: usize = 256;
+const DISK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn prune_disk_thumbnails(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lthumb") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((modified, len, path));
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut count = files.len();
+    for (_, len, path) in files {
+        if count <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count -= 1;
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 fn write_disk_thumbnail(dir: &Path, key: u64, thumbnail: &Thumbnail) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -148,8 +186,12 @@ fn write_disk_thumbnail(dir: &Path, key: u64, thumbnail: &Thumbnail) {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = dir.join(format!("{key:016x}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp_path, &buf).is_ok() && std::fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    if std::fs::write(&tmp_path, &buf).is_ok() {
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        } else {
+            prune_disk_thumbnails(dir, DISK_MAX_FILES, DISK_MAX_BYTES);
+        }
     }
 }
 
@@ -439,5 +481,36 @@ mod tests {
         let reloaded = cold.load(&a).unwrap();
         assert_eq!((reloaded.width, reloaded.height), (16, 16));
         assert_eq!(reloaded.bytes(), first_a.bytes());
+    }
+
+    #[test]
+    fn disk_cache_prunes_oldest_entries_above_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        std::fs::create_dir_all(&disk).unwrap();
+        let thumb = Thumbnail::new(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([10, 20, 30]),
+        )));
+        for key in 1u64..=5 {
+            write_disk_thumbnail(&disk, key, &thumb);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        prune_disk_thumbnails(&disk, 2, u64::MAX);
+        let remaining: Vec<_> = std::fs::read_dir(&disk)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lthumb"))
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        // Byte limit prunes down further even when file count is within limit.
+        prune_disk_thumbnails(&disk, 10, 800);
+        let after_bytes: Vec<_> = std::fs::read_dir(&disk)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lthumb"))
+            .collect();
+        assert_eq!(after_bytes.len(), 1);
     }
 }

@@ -4,7 +4,6 @@
 use super::view::Placed;
 
 /// Smaller pictures than this share leave out some points. Nobody can see what they show.
-#[cfg(test)]
 const MOST: f64 = 8.0;
 
 /// The readings for every point of the window in one direction.
@@ -21,12 +20,10 @@ pub struct Line {
 }
 
 /// How far a pixel is seen, and how much at each distance.
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Curve(f64, fn(f64) -> f64);
 
 /// Lanczos, which mpv enlarges with as well.
-#[cfg(test)]
 const ENLARGE: Curve = Curve(3.0, |distance| {
     let angle = std::f64::consts::PI * distance;
     if angle.abs() < 1e-9 {
@@ -37,7 +34,6 @@ const ENLARGE: Curve = Curve(3.0, |distance| {
 
 /// Keys' curve, a little sharper than usual. It takes fewer readings, and a smaller picture shows
 /// no difference.
-#[cfg(test)]
 const REDUCE: Curve = Curve(2.0, |distance| {
     let x = distance.abs();
     if x < 1.0 {
@@ -48,7 +44,6 @@ const REDUCE: Curve = Curve(2.0, |distance| {
 });
 
 /// The readings around a place in a line of pixels, which has its first pixel from 0 to 1.
-#[cfg(test)]
 fn readings(place: f64, pixels: f64, width: f64) -> Vec<[f32; 2]> {
     let Curve(reach, curve) = if width > 1.0 { REDUCE } else { ENLARGE };
     let first = (place - 0.5 - reach * width).ceil();
@@ -79,7 +74,6 @@ fn readings(place: f64, pixels: f64, width: f64) -> Vec<[f32; 2]> {
 impl Line {
     /// `scale` is the length of a pixel in the window, where the picture starts at `offset`.
     /// `back`: it runs from right to left, or upwards. `shift`: the pixels lie this much further.
-    #[cfg(test)]
     fn new(pixels: i32, scale: f64, offset: f64, back: bool, window: i32, shift: f64) -> Self {
         let pixels = f64::from(pixels);
         let end = (offset + pixels * scale).min(f64::from(window));
@@ -118,27 +112,6 @@ impl Line {
             rows,
         }
     }
-
-    /// Bounds and linear sampling coordinates without separable filter taps.
-    fn direct(pixels: i32, scale: f64, offset: f64, back: bool, window: i32) -> Self {
-        let pixels = f64::from(pixels);
-        let end = (offset + pixels * scale).min(f64::from(window));
-        let (start, end) = (offset.max(0.0).round() as i32, end.round() as i32);
-        let place = |point: f64| {
-            let place = (point - offset) / scale;
-            if back { pixels - place } else { place }
-        };
-        Self {
-            start,
-            end,
-            window,
-            places: (
-                (place(0.0) / pixels) as f32,
-                ((place(1.0) - place(0.0)) / pixels) as f32,
-            ),
-            rows: Vec::new(),
-        }
-    }
 }
 
 /// How to draw a picture into a window: across and down in the window. A quarter turn makes
@@ -174,36 +147,12 @@ impl Plan {
         (row(low - 1.0), row(high + 2.0))
     }
 
-    #[cfg(test)]
     pub fn new(placed: &Placed, size: (i32, i32), window: (i32, i32)) -> Self {
         Self::shifted(placed, size, window, 0.0)
     }
 
-    /// Single-pass hardware bilinear plan without separable gather taps or intermediate textures.
-    pub fn direct(placed: &Placed, (width, height): (i32, i32), window: (i32, i32)) -> Self {
-        let turned = placed.turns % 2 == 1;
-        let (across, down) = if turned {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let line = |pixels: i32, scale: f32, offset: f32, back: bool, window: i32| {
-            let length = (f64::from(scale) * f64::from(pixels)).round().max(1.0);
-            let scale = length / f64::from(pixels);
-            Line::direct(pixels, scale, f64::from(offset), back, window)
-        };
-        let ((x, y), (left, top)) = (placed.scale, placed.offset);
-        Self {
-            across: line(across, x, left, matches!(placed.turns, 1 | 2), window.0),
-            down: line(down, y, top, matches!(placed.turns, 2 | 3), window.1),
-            turned,
-            height: down,
-        }
-    }
-
     /// Another one for the colours, stored in half the size, if the picture is enlarged. Otherwise
     /// nobody can see more of them than one reading shows. Both have as many rows.
-    #[cfg(test)]
     pub fn with_colours(
         placed: &Placed,
         size: (i32, i32),
@@ -232,7 +181,6 @@ impl Plan {
         (plan, Some(colours))
     }
 
-    #[cfg(test)]
     fn shifted(
         placed: &Placed,
         (width, height): (i32, i32),
@@ -385,30 +333,5 @@ mod tests {
         assert_eq!(first(1), (true, 0.75, 0.125));
         assert_eq!(first(2), (false, 0.875, 0.75));
         assert_eq!(first(3), (true, 0.25, 0.875));
-    }
-
-    #[test]
-    fn direct_plan_matches_places_and_bounds_without_rows() {
-        for turns in 0..4 {
-            let placed = Placed {
-                scale: (1.5, 0.75),
-                offset: (-10.0, 20.0),
-                turns,
-                ..Placed::WHOLE
-            };
-            let full = Plan::new(&placed, (1920, 1080), (1280, 720));
-            let direct = Plan::direct(&placed, (1920, 1080), (1280, 720));
-            assert!(direct.is_whole());
-            assert!(direct.across.rows.is_empty());
-            assert!(direct.down.rows.is_empty());
-            assert_eq!(direct.turned, full.turned);
-            assert_eq!(direct.height, full.height);
-            assert_eq!(direct.across.start, full.across.start);
-            assert_eq!(direct.across.end, full.across.end);
-            assert_eq!(direct.across.places, full.across.places);
-            assert_eq!(direct.down.start, full.down.start);
-            assert_eq!(direct.down.end, full.down.end);
-            assert_eq!(direct.down.places, full.down.places);
-        }
     }
 }

@@ -7,6 +7,13 @@ The installer is not signed, so Windows may warn you: choose *More info*, then *
 - An installed original from GitHub is replaced. Your wallpapers and settings stay.
 - The Microsoft Store version is a separate app. Close it and turn off its start with Windows before you use this one.
 
+**New in 3.1.5**
+
+- **Restored high-quality video scaling:** restored Lanczos/Keys scaling filters in `lively-player-media` whenever video frames are resized, keeping the single-pass fast path only for 1:1 unscaled frames so visual quality is never traded for speed.
+- **Multi-monitor shared player & screenshot fixes:** fixed partial-close routing in `lively-core` so closing one duplicated wallpaper or disconnecting a display forwards the per-output close command instead of terminating the shared native player; fixed secondary-monitor CLI screenshot reply routing to key on the active actor ID.
+- **Update & channel-switch reliability:** coalesced overlapping identical release-channel switches to prevent duplicate installer launches, cancelled superseded switches to another channel, wired cancellation directly into active HTTP downloads, and fixed the update-cleanup test directory check.
+- **Thumbnail cache & benchmark verification:** added bounded LRU/mtime eviction (256 files / 64 MiB) to the UI thumbnail disk cache, tightened steady-state video working-set and picture-benchmark visibility checks, and regenerated the 6-sandbox benchmark results on the actual 3.1.5 build.
+
 **New in 3.1.4**
 
 - **Faster video playback and lower GPU usage:** switched unadjusted video scaling to a single-pass bilinear filter path in `lively-player-media`, skipping redundant colour/filter buffer uploads and RNG updates when defaults are unchanged. Playing video GPU dropped from 16.6% to 12.8% (59.3% less than original), video memory dropped to 55.3 MiB (71.7% better), playing video CPU dropped to 0.204% (67.0% better), and committed memory dropped to 43.9 MiB (70.5% better).

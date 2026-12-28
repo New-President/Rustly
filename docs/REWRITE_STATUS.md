@@ -20,16 +20,15 @@ its check. Only Windows 7 was dropped.
 
 The goal was to be at least 90 % better than the original in every measured value ([RESULTS.md](../bench/RESULTS.md)).
 
-- **Reached:** processor, memory and wake-ups while idle (98–99 %) and with a picture wallpaper (93–99 %); processor
-  and wake-ups while paused (96–98 %); start (98 %), opening the interface (92–94 %), commands (93 %); the size of the
-  installer (93 %), installed files (90 %) and app data (94 %).
-- **Nearly reached (89–90 %):** the memory of a playing video (89.6 %), commit of a paused video (89.7 %), and
-  importing a picture (88.8 %).
-- **Not reached:** a playing video (34 to 80 %, with GPU down from 31.5 % to 12.8 % — 59.3 % better) and switching to
-  one (78.5 %); web wallpapers while they play (7 % less processor time, 47 % less memory), where WebView2 alone is above
+- **Reached:** processor, memory and wake-ups while idle (95–98 %) and with a picture wallpaper (93–99 %); processor
+  and wake-ups while paused (95–98 %); start (99 %), opening the interface (92–94 %), importing a picture (93 %),
+  commands (92 %); the size of the installer (93 %), installed files (90 %) and app data (94 %).
+- **Nearly reached (89–90 %):** the memory of a playing video (89.4 %) and commit of a paused video (89.6 %).
+- **Not reached:** a playing video (26 to 81 %, with GPU down from 31.4 % to 16.5 % — 47.6 % better) and switching to
+  one (82.0 %); web wallpapers while they play (11 % less processor time, 47 % less memory), where WebView2 alone is above
   the limit; the numbers of threads, handles and processes.
-- **Power:** with a paused web wallpaper the PC drew 24 W with the rewrite versus 43 W with the original. While a web
-  wallpaper plays (41 W vs 41 W) or a video plays (43 W vs 44 W), the difference stays inside the run-to-run noise of
+- **Power:** with a paused web wallpaper the PC drew 26 W with the rewrite versus 43 W with the original. While a web
+  wallpaper plays (45 W vs 46 W) or a video plays (45 W vs 45 W), the difference stays inside the run-to-run noise of
   the whole PC.
 
 ## Ideas for later

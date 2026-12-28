@@ -479,13 +479,15 @@ fn execute_with_startup(
                 return Ok(false);
             };
             engine.screenshot(&id, &path.to_string_lossy())?;
-            // The reply waits for the player's answer.
+            // The reply waits for the player's answer, keyed by the owning actor ID
+            // (which for duplicated wallpapers is the primary monitor's wallpaper ID).
+            let actor = engine.actor_id(&id);
             let name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            state.pending_screenshot = Some((id, name));
+            state.pending_screenshot = Some((actor, name));
             Ok(false)
         }
         Command::CustomiseWallpaper(options) => {
@@ -1035,6 +1037,34 @@ mod tests {
         assert_eq!(
             parse(&["screensaver", "--show", "true", "--fadeIn", "false"]),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn duplicate_secondary_monitor_screenshot_keys_on_actor_id() {
+        let mut core = Fixture::new(WallpaperArrangement::duplicate);
+        let a = core.installed("a");
+        core.run(&["setwp", "--file", &a]).unwrap();
+        let engine = core.state.wallpapers.as_ref().unwrap();
+        let secondary_id = engine
+            .running
+            .iter()
+            .find(|(_, r)| r.display.device_id.as_deref() == Some("d2"))
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        let expected_actor = engine.actor_id(&secondary_id);
+        let out = core.state.paths.temp_dir.join("dup-shot.jpg");
+        core.run(&[
+            "screenshot",
+            "--monitor",
+            "2",
+            "--file",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            core.state.pending_screenshot,
+            Some((expected_actor, "dup-shot.jpg".into()))
         );
     }
 }

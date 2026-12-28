@@ -43,7 +43,8 @@ def sample_run(index=1):
                 sizes=dict.fromkeys(SANDBOX_SIZES, 2**20) | {"installedPlugins": 2**18},
                 times={key: [1, 1.1, 1.2] for key in SANDBOX_TIMES} | {"command": [0.1, 0.2, 0.3]},
                 proof=dict(web=frames, interface=copy.deepcopy(frames), paused=dict(frozen=True, before=101, after=101, resumed=126),
-                           pausedVideo=dict(frozen=True), libraryCards=["Bench A Animation", "Bench B Video"],
+                           pausedVideo=dict(frozen=True), picture=dict(beforeMatches=70, afterMatches=70),
+                           libraryCards=["Bench A Animation", "Bench B Video"],
                            video=["1" * 96, "2" * 96], import1="one", import2="two", import3="three"),
                 states=states)
 
@@ -260,9 +261,12 @@ class SandboxResultsTests(unittest.TestCase):
             with self.assertRaisesRegex(Invalid, "picture screenshot does not show expected wallpaper"):
                 validate_sandbox(run, self.directory)
 
-        # Restore valid image, but fail if pre/post measurement proof shows disappearance.
+        # Restore valid image, but fail if pre/post measurement proof shows disappearance or is missing.
         write_solid_png(self.directory / "picture.png", 160, 90, (29, 115, 147))
         run["proof"]["picture"]["afterMatches"] = 12
+        with self.assertRaisesRegex(Invalid, "not visibly applied"):
+            validate_sandbox(run, self.directory)
+        del run["proof"]["picture"]
         with self.assertRaisesRegex(Invalid, "not visibly applied"):
             validate_sandbox(run, self.directory)
 

@@ -645,6 +645,10 @@ fn a_running_video_keeps_only_the_memory_it_still_uses() {
     let (running, peak) = resident(player.process.pid());
     println!("{} KB peak, then {} KB", peak / 1024, running / 1024);
     assert!(running * 10 < peak * 8, "{peak}, then {running}");
+    assert!(
+        running < 40 * 1024 * 1024,
+        "steady-state working set {running} exceeded 40 MiB"
+    );
     player.close();
 }
 
